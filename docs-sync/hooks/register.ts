@@ -14,6 +14,13 @@ const PROMPT_BUDGET = 300_000
 const MAX_PARTS = 5
 // 全部判定することを選んだときの回数の上限(待ち時間と使用量の安全弁)。入りきらないファイルは、判定できなかったものとして扱う
 const MAX_PARTS_ALL = 20
+// 差分を分けて判定するときに、同時に呼ぶ数。多いほど待ち時間は短いが、レート制限にかかりやすい
+const CONCURRENCY = 3
+// 時間が経てば解消しうる失敗(レート制限・混雑・サーバーの失敗)で、分けた 1 回分を呼び直す回数の上限。
+// $.clock で待つと hook の持ち時間(10 秒)を使うので、待たずに待ち行列の最後に戻し、ほかの回を呼んでいる間に間を空ける
+const MAX_RETRIES = 2
+// 呼び直す API の失敗の種類
+const RETRYABLE_ERRORS = new Set(['rate_limit', 'overloaded', 'server_error'])
 // 判定の対象にするドキュメント
 const DOC_FILE = /\.mdx?$/
 // 差分を分けるときに判定から外すファイル。lock ファイル・minify されたもの・source map は、ドキュメントとのずれに関係しない
@@ -27,35 +34,36 @@ type Lang = 'ja' | 'en'
 const UI_TEXT = {
   ja: {
     cancel: '中止する',
-    progress: (i: number, n: number) => `docs-sync: 差分を分けて確認しています(${i}/${n})`,
+    progress: (done: number, n: number) => `docs-sync: 差分を分けて確認しています(${n} 回中 ${done} 回が完了)`,
     failed: (reason: string, ask: string) => `docs-sync: 実装とドキュメントの差異を確認できませんでした(${reason})。${ask}`,
     failedFiles: (reason: string, files: string[], ask: string) =>
       `docs-sync: 差分が大きく、一部のファイルで実装とドキュメントの差異を確認できませんでした(${reason})。確認できなかったファイル: ${listFiles(files, n => ` ほか ${n} 件`)}。${ask}`,
     manyParts: (n: number, limit: number) =>
       n <= limit
-        ? `docs-sync: 差分が大きく、全部を確認するには ${n} 回の判定が要ります(1 回最大 10 分で、最悪 ${duration(n, 'ja')}ほど)。どう進めますか?`
-        : `docs-sync: 差分が大きく、全部を確認するには ${n} 回の判定が要りますが、判定できるのは ${limit} 回までです(1 回最大 10 分で、最悪 ${duration(limit, 'ja')}ほど)。どう進めますか?`,
+        ? `docs-sync: 差分が大きく、全部を確認するには ${n} 回の判定が要ります(1 回最大 10 分で、${CONCURRENCY} 回ずつ同時に判定するので、最悪 ${duration(n, 'ja')}ほど)。どう進めますか?`
+        : `docs-sync: 差分が大きく、全部を確認するには ${n} 回の判定が要りますが、判定できるのは ${limit} 回までです(1 回最大 10 分で、${CONCURRENCY} 回ずつ同時に判定するので、最悪 ${duration(limit, 'ja')}ほど)。どう進めますか?`,
     checkAll: (n: number, limit: number) => (n <= limit ? '全部判定する' : `${limit} 回分まで判定する`),
     checkSome: (some: number) => `${some} 回分だけ判定し、残りは確認せずに進める`,
   },
   en: {
     cancel: 'Cancel',
-    progress: (i: number, n: number) => `docs-sync: checking the diff in parts (${i}/${n})`,
+    progress: (done: number, n: number) => `docs-sync: checking the diff in parts (${done} of ${n} done)`,
     failed: (reason: string, ask: string) => `docs-sync: could not check the documentation against the implementation (${reason}). ${ask}`,
     failedFiles: (reason: string, files: string[], ask: string) =>
       `docs-sync: the diff is large, and some files could not be checked against the documentation (${reason}). Files not checked: ${listFiles(files)}. ${ask}`,
     manyParts: (n: number, limit: number) =>
       n <= limit
-        ? `docs-sync: the diff is large, and checking all of it takes ${n} checks (up to 10 minutes each, ${duration(n, 'en')} at worst). How do you want to go ahead?`
-        : `docs-sync: the diff is large, and checking all of it takes ${n} checks, but at most ${limit} can run (up to 10 minutes each, ${duration(limit, 'en')} at worst). How do you want to go ahead?`,
+        ? `docs-sync: the diff is large, and checking all of it takes ${n} checks (up to 10 minutes each, ${CONCURRENCY} at a time, ${duration(n, 'en')} at worst). How do you want to go ahead?`
+        : `docs-sync: the diff is large, and checking all of it takes ${n} checks, but at most ${limit} can run (up to 10 minutes each, ${CONCURRENCY} at a time, ${duration(limit, 'en')} at worst). How do you want to go ahead?`,
     checkAll: (n: number, limit: number) => (n <= limit ? 'Check all of it' : `Check up to ${limit} parts`),
     checkSome: (some: number) => `Check ${some} parts only, and go ahead without checking the rest`,
   },
 } satisfies Record<Lang, unknown>
 
-// 判定 n 回分の最悪の待ち時間。1 時間未満は分、それ以上は 30 分単位の時間で表す(実際より短く見せないよう切り上げる)
+// 判定 n 回分(CONCURRENCY 回ずつ同時に呼ぶ)の最悪の待ち時間。呼び直しの分は含めない。
+// 1 時間未満は分、それ以上は 30 分単位の時間で表す(実際より短く見せないよう切り上げる)
 function duration(n: number, lang: Lang): string {
-  const minutes = (n * JUDGE_TIMEOUT_MS) / 60_000
+  const minutes = (Math.ceil(n / CONCURRENCY) * JUDGE_TIMEOUT_MS) / 60_000
   if (minutes < 60) return lang === 'ja' ? `${minutes} 分` : `${minutes} minutes`
   const hours = Math.ceil((minutes / 60) * 2) / 2
   return lang === 'ja' ? `${hours} 時間` : `${hours} hour${hours === 1 ? '' : 's'}`
@@ -115,12 +123,14 @@ const setHead = (remote: string): Hint => a =>
 // 判定できなかったことを表す。ユーザーに続けるか聞く。
 // hints は止めたときに示す手段、files は判定できなかったファイル、
 // skip はユーザーが続けることを選んだときに記録する先(もう一度実行しても判定できない、差分が大きすぎるときだけ)。
-// declined は、ユーザーがすでに中止を選んだので、もう一度は聞かずに止めること
+// declined は、ユーザーがすでに中止を選んだので、もう一度は聞かずに止めること。
+// retryable は、時間が経てば解消しうる API の失敗(RETRYABLE_ERRORS)で、呼び直せば判定できるかもしれないこと
 class CheckFailed extends Error {
   hints: Hint[]
   files: string[]
   skip?: Skip
   declined?: boolean
+  retryable?: boolean
   constructor(message: string, hints: Hint[] = [], files: string[] = []) {
     super(message)
     this.hints = hints
@@ -365,7 +375,7 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   if (fits(whole)) {
     const changed = (await git($, ['diff', '--name-only', range], root)) ?? ''
     const selected = await selectDocs($, model, docs, PROMPT_BUDGET - whole.length, changed, signal)
-    const findings = await judge($, model, selected, whole, signal)
+    const findings = await retryOnce(() => judge($, model, selected, whole, signal), signal)
     if (findings.length > 0) return { status: 'drift', findings, unchecked: [] }
     const checked = `checked the diff ${base}...${short} against ${selected.length} of ${docs.length} documents and found no mismatch between the implementation and the documentation`
     return { status: 'ok', detail: checked, checked: true }
@@ -398,26 +408,12 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   const leftOver = parts.slice(plan.limit).flatMap(p => p.files)
   const unchecked = [...tooLarge, ...files.unreadable, ...(plan.agreed ? [] : leftOver)]
 
-  // ずれが見つかっても、残りの部分も最後まで判定して、まとめて伝える
-  const findings: Finding[] = []
-  const failures: string[] = []
-  const text = judged.length > 1 ? UI_TEXT[await uiLang($)] : undefined
-  try {
-    for (const [i, part] of judged.entries()) {
-      if (text !== undefined) showStatus($, text.progress(i + 1, judged.length))
-      // 1 回で済むなら、分けていることは伝えない(ほかのファイルについての指摘を控えさせないため)
-      const context = judged.length > 1 ? { index: i + 1, count: judged.length, changed } : undefined
-      try {
-        findings.push(...(await judge($, model, selected, part.diff, signal, context)))
-      } catch (err) {
-        if (!(err instanceof CheckFailed)) throw err
-        failures.push(err.message)
-        unchecked.push(...part.files)
-      }
-    }
-  } finally {
-    if (judged.length > 1) showStatus($, undefined)
-  }
+  // ずれが見つかっても、残りの部分も最後まで判定して、まとめて伝える。CONCURRENCY 回ずつ同時に呼び、
+  // 結果は終わった順でなく回の順に並べる
+  const results = await judgeParts($, model, selected, judged, changed, signal)
+  const findings = results.flatMap(r => ('findings' in r ? r.findings : []))
+  const failures = results.flatMap(r => ('failure' in r ? [r.failure] : []))
+  for (const [i, r] of results.entries()) if ('failure' in r) unchecked.push(...judged[i]!.files)
 
   if (findings.length > 0) return { status: 'drift', findings, unchecked: plan.agreed ? [...unchecked, ...leftOver] : unchecked }
   // 先に確認せずに進めることが選ばれた回(agreed の leftOver)は、もう答えが出ているので、判定後の問いのファイルには並べない。
@@ -455,6 +451,61 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   }
   const checked = `checked the diff ${base}...${short}${how}${left} against ${selected.length} of ${docs.length} documents and found no mismatch between the implementation and the documentation`
   return { status: 'ok', detail: checked, checked: true }
+}
+
+// 分けた差分を、CONCURRENCY 回ずつ同時に判定する。結果は回の順に返す。
+// 時間が経てば解消しうる失敗の回は、待ち行列の最後に戻して MAX_RETRIES 回まで呼び直す(ほかの回の呼び出しの間に間が空く)。
+// 判定の失敗(CheckFailed)でない例外は、残りの呼び出しを止めてから投げ直す
+async function judgeParts(
+  $: EngineInterface,
+  model: string,
+  docs: Doc[],
+  parts: Piece[],
+  changed: string,
+  signal: AbortSignal,
+): Promise<({ findings: Finding[] } | { failure: string })[]> {
+  const results: ({ findings: Finding[] } | { failure: string })[] = []
+  const queue = parts.map((_, i) => ({ i, tries: 0 }))
+  const stop = new AbortController()
+  const onAbort = () => stop.abort()
+  signal.addEventListener('abort', onAbort)
+  if (signal.aborted) stop.abort()
+  const text = parts.length > 1 ? UI_TEXT[await uiLang($)] : undefined
+  let done = 0
+  const progress = () => {
+    if (text !== undefined) showStatus($, text.progress(done, parts.length))
+  }
+  // 呼び直す回を戻した worker は、そのまま次を取るので、戻した回が取り残されることはない
+  const worker = async () => {
+    for (let job = queue.shift(); job !== undefined; job = queue.shift()) {
+      const part = parts[job.i]!
+      // 1 回で済むなら、分けていることは伝えない(ほかのファイルについての指摘を控えさせないため)
+      const context = parts.length > 1 ? { index: job.i + 1, count: parts.length, changed } : undefined
+      try {
+        results[job.i] = { findings: await judge($, model, docs, part.diff, stop.signal, context) }
+      } catch (err) {
+        if (!(err instanceof CheckFailed)) {
+          stop.abort()
+          throw err
+        }
+        if (err.retryable === true && job.tries < MAX_RETRIES && !stop.signal.aborted) {
+          queue.push({ i: job.i, tries: job.tries + 1 })
+          continue
+        }
+        results[job.i] = { failure: err.message }
+      }
+      done += 1
+      progress()
+    }
+  }
+  try {
+    progress()
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, parts.length) }, worker))
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+    if (text !== undefined) showStatus($, undefined)
+  }
+  return results
 }
 
 // 確認なしで判定する回数を超えるとき、判定を始める前にどこまで判定するかをユーザーに聞く。
@@ -905,7 +956,7 @@ async function readDocs($: EngineInterface, root: string, head: string): Promise
 async function selectDocs($: EngineInterface, model: string, docs: Doc[], room: number, changed: string, signal: AbortSignal): Promise<Doc[]> {
   if (docs.reduce((n, d) => n + d.text.length, 0) <= room) return docs
 
-  const r = await complete($, model, SELECT_SYSTEM, selectPrompt(docs, changed), signal)
+  const r = await retryOnce(() => complete($, model, SELECT_SYSTEM, selectPrompt(docs, changed), signal), signal)
   const wanted = parseJson(r.text)
   if (!Array.isArray(wanted)) throw unreadable(r)
   const names = new Set(wanted.map(p => normalizePath(String(p))))
@@ -959,8 +1010,21 @@ async function complete($: EngineInterface, model: string, system: string, promp
         : `empty-reply after ${used} output tokens`
       : r.reason === 'aborted'
         ? abortReason(signal.aborted, await elapsedSince($, signal, start))
-        : r.reason
-  throw new CheckFailed(`model call failed (${why})`, [RETRY])
+        : `api-error: ${r.error}${r.status === null ? '' : ` (${r.status})`}`
+  const err = new CheckFailed(`model call failed (${why})`, [RETRY])
+  if (r.reason === 'api-error' && RETRYABLE_ERRORS.has(r.error)) err.retryable = true
+  throw err
+}
+
+// 1 回だけの呼び出し(ドキュメントを選ぶ・分けずに判定する)は、時間が経てば解消しうる失敗なら、すぐに 1 回だけ呼び直す
+// (待つと hook の持ち時間を使うので待たない)
+async function retryOnce<T>(call: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  try {
+    return await call()
+  } catch (err) {
+    if (!(err instanceof CheckFailed) || err.retryable !== true || signal.aborted) throw err
+    return call()
+  }
 }
 
 // 今の時刻。$.clock は dispatch なので失敗しうる。失敗したら undefined を返す
