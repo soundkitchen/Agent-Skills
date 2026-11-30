@@ -209,17 +209,22 @@ async function checkPrCreate($: EngineInterface, pr: PrCreate, signal: AbortSign
   const { remote, branch } = await prTarget($, root, pr)
   const base = await resolveBase($, root, remote, branch)
   if (base === undefined) throw new CheckFailed(baseFailure(remote, branch), [fetchBase(remote)])
-  const prBranch = pr.head !== undefined ? pr.head.slice(pr.head.indexOf(':') + 1) : await upstreamBranch($, root)
+  const prBranch = pr.head !== undefined ? pr.head.slice(pr.head.indexOf(':') + 1) : await upstreamBranch($, root, base)
   return check($, root, base, head, signal, prBranch)
 }
 
 // --head がないときの PR のブランチ。今のブランチが追跡しているブランチ(branch.<名前>.merge)の名前で、
-// push のときに PR の head と突き合わせる名前と同じになる。追跡していなければ今のブランチ、detached なら不明
-async function upstreamBranch($: EngineInterface, root: string): Promise<string | undefined> {
+// push のときに PR の head と突き合わせる名前と同じになる。追跡していないとき、または base を追跡しているとき
+// (git switch -c feat origin/main など。追跡先は PR のブランチではない)は今のブランチ。detached なら不明
+async function upstreamBranch($: EngineInterface, root: string, base: string): Promise<string | undefined> {
   const current = await git($, ['symbolic-ref', '--short', '--quiet', 'HEAD'], root)
   if (current === undefined || current === '') return undefined
   const merge = await git($, ['config', `branch.${current}.merge`], root)
-  return merge !== undefined && merge.startsWith('refs/heads/') ? merge.slice('refs/heads/'.length) : current
+  if (merge === undefined || !merge.startsWith('refs/heads/')) return current
+  const name = merge.slice('refs/heads/'.length)
+  const remote = await git($, ['config', `branch.${current}.remote`], root)
+  const tracked = remote === undefined || remote === '.' ? name : `${remote}/${name}`
+  return tracked === base || name === base ? current : name
 }
 
 // PR を出す先のリポジトリ(fork の構成なら元のリポジトリ)を指す remote と、base のブランチ

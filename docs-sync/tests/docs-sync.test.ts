@@ -880,6 +880,20 @@ describe('docs-sync on a large diff', () => {
     expect(questions.length).toBe(2)
   })
 
+  test('uses the name of the branch itself, not the base it tracks, for the pull request', async ($, on) => {
+    // git switch -c fix/foo origin/main のように、base を追跡しているブランチ
+    const questions: string[] = []
+    let drift = true
+    const calls = world(on, { files: manyFiles(7), upstream: 'main', prs: [OPEN_PR], model: prompt => (drift ? DRIFT(prompt) : OK(prompt)) })
+    answering(on, 'Check all of it', questions)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    drift = false
+    // PR の head(fix/foo)への push で、同じ PR として聞かない
+    await $.tool.call({ tool: 'Bash', command: 'git push origin fix/foo' })
+    expect(questions.length).toBe(1)
+    expect(calls.model).toBe(14)
+  })
+
   test('uses the name of the tracked branch for the pull request, so that a push to it does not ask again', async ($, on) => {
     const questions: string[] = []
     let drift = true
