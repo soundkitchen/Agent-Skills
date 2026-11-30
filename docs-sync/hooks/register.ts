@@ -420,19 +420,24 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   }
 
   if (findings.length > 0) return { status: 'drift', findings, unchecked: plan.agreed ? [...unchecked, ...leftOver] : unchecked }
-  // 先に確認せずに進めることが選ばれた回(agreed の leftOver)は、もう答えが出ているので、判定後の問いには並べない
+  // 先に確認せずに進めることが選ばれた回(agreed の leftOver)は、もう答えが出ているので、判定後の問いのファイルには並べない。
+  // ただし理由は Claude にも伝わるので、判定していないことは残し、「ずれがない」のは判定した回だけだと分かるようにする
   if (unchecked.length > 0) {
+    const agreedLeft = plan.agreed && leftOver.length > 0
     const why = [
       ...(tooLarge.length > 0 ? [`${tooLarge.length} too large to check on their own`] : []),
       ...(files.unreadable.length > 0 ? [`git diff failed for ${files.unreadable.length}`] : []),
       ...(leftOver.length > 0 && !plan.agreed ? [`the diff needed ${parts.length} parts and only ${plan.limit} are checked`] : []),
       ...failures.map(f => `a part failed: ${f}`),
     ].join('; ')
-    const rest = failures.length < judged.length ? ', and the rest has no mismatch' : ''
+    const skipped = agreedLeft
+      ? `. The user chose beforehand not to check the other ${parts.length - judged.length} parts (${leftOver.length} files), so they were not checked either`
+      : ''
+    const rest = failures.length < judged.length ? (agreedLeft ? ', and the parts that were checked have no mismatch' : ', and the rest has no mismatch') : ''
     // 一時的な失敗があれば、もう一度実行すれば判定できるかもしれないので、続けることを選んでも記録しない
     const transient = files.unreadable.length > 0 || failures.length > 0
     const err = new CheckFailed(
-      `the diff is too large to check in full: ${unchecked.length} changed files could not be checked (${why})${rest}`,
+      `the diff is too large to check in full: ${unchecked.length} changed files could not be checked (${why})${rest}${skipped}`,
       transient ? [RETRY, SPLIT_PR, DISABLE] : [SPLIT_PR, DISABLE],
       unchecked,
     )

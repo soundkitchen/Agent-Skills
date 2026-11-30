@@ -825,12 +825,15 @@ describe('docs-sync on a large diff', () => {
       const answer = questions.length === 1 ? 'Check 5 parts only, and go ahead without checking the rest' : 'Create the PR anyway'
       return { result: { questions: e.questions, answers: { [question]: answer } } }
     })
-    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(calls.model).toBe(5)
     expect(calls.ran).toEqual(['gh pr create --fill'])
     expect(questions[1]).toContain('src/huge.ts')
     expect(questions[1]).not.toContain('src/f05.ts')
     expect(questions[1]).not.toContain('only 5 are checked')
+    // 判定していない残りの回まで、ずれがないとは伝えない
+    expect(r.context?.[0]).toContain('1 changed files could not be checked (1 too large to check on their own), and the parts that were checked have no mismatch. The user chose beforehand not to check the other 2 parts (2 files), so they were not checked either')
+    expect(r.context?.[0]).not.toContain('the rest has no mismatch')
   })
 
   test('blocks with the findings and the files left unchecked when the 5 parts find a drift', async ($, on) => {
