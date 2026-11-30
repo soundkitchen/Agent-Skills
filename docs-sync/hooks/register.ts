@@ -73,11 +73,12 @@ function duration(n: number, lang: Lang): string {
 // part は、差分を分けて判定したときに、その指摘が出た回(1 から)。1 回で判定したときはない
 type Finding = { doc: string; issue: string; fix: string; part?: number }
 // ok の detail は、通した理由を Claude に伝える文。skips は、コマンドが実行されたら記録する、
-// ユーザーが確認せずに進めることを選んだコミット
+// ユーザーが確認せずに進めることを選んだコミット。plans は、差分が大きいときの問いへの答えを覚えた(または使った)キーで、
+// コマンドがユーザーに拒否されたら忘れる
 // drift の unchecked は、差分を分けて判定したときに判定できなかったファイル
 // split は、同じコマンドの中の mover のために判定できないので、分けて実行させる
 type Verdict =
-  | { status: 'ok'; detail: string; skips?: Skip[] }
+  | { status: 'ok'; detail: string; skips?: Skip[]; plans?: string[] }
   | { status: 'drift'; findings: Finding[]; unchecked: string[] }
   | { status: 'split'; mover: string }
 type Doc = { path: string; text: string }
@@ -132,6 +133,8 @@ class CheckFailed extends Error {
   skip?: Skip
   declined?: boolean
   retryable?: boolean
+  // 差分が大きいときの問いへの答えを覚えた(または使った)キー。続けることを選んだコマンドが拒否されたら忘れる
+  plans?: string[]
   constructor(message: string, hints: Hint[] = [], files: string[] = []) {
     super(message)
     this.hints = hints
@@ -166,8 +169,9 @@ export const register: Register = on => {
       if (failed.declined === true || !(await confirmAfterFailure($, action, failed))) return { deny: failureDeny(action, reason, failed.hints) }
       const r = await next(e)
       // 差分が大きすぎて判定しきれなかったコミットで続けることを選び、コマンドが実行されたら、
-      // 同じ base ではもう判定しない
+      // 同じ base ではもう判定しない。拒否されたら、問いへの答えを忘れて選び直せるようにする
       if (r.deny === undefined) await remember($, failed.skip === undefined ? [] : [failed.skip])
+      else await forgetPlans($, failed.plans ?? [])
       return withNote(r, failureNote(action, reason))
     }
 
@@ -176,6 +180,7 @@ export const register: Register = on => {
     if (verdict.status === 'ok') {
       const r = await next(e)
       if (r.deny === undefined) await remember($, verdict.skips ?? [])
+      else await forgetPlans($, verdict.plans ?? [])
       return withNote(r, passNote(action, verdict.detail))
     }
     if (verdict.status === 'split') return { deny: splitDeny(action, verdict.mover) }
@@ -204,10 +209,17 @@ async function checkPrCreate($: EngineInterface, pr: PrCreate, signal: AbortSign
   const { remote, branch } = await prTarget($, root, pr)
   const base = await resolveBase($, root, remote, branch)
   if (base === undefined) throw new CheckFailed(baseFailure(remote, branch), [fetchBase(remote)])
-  // PR のブランチ(fork の owner:branch はブランチ名だけ)。--head がなければ今のブランチ(detached なら不明)
-  const prBranch =
-    pr.head !== undefined ? pr.head.slice(pr.head.indexOf(':') + 1) : await git($, ['symbolic-ref', '--short', '--quiet', 'HEAD'], root)
+  const prBranch = pr.head !== undefined ? pr.head.slice(pr.head.indexOf(':') + 1) : await upstreamBranch($, root)
   return check($, root, base, head, signal, prBranch)
+}
+
+// --head がないときの PR のブランチ。今のブランチが追跡しているブランチ(branch.<名前>.merge)の名前で、
+// push のときに PR の head と突き合わせる名前と同じになる。追跡していなければ今のブランチ、detached なら不明
+async function upstreamBranch($: EngineInterface, root: string): Promise<string | undefined> {
+  const current = await git($, ['symbolic-ref', '--short', '--quiet', 'HEAD'], root)
+  if (current === undefined || current === '') return undefined
+  const merge = await git($, ['config', `branch.${current}.merge`], root)
+  return merge !== undefined && merge.startsWith('refs/heads/') ? merge.slice('refs/heads/'.length) : current
 }
 
 // PR を出す先のリポジトリ(fork の構成なら元のリポジトリ)を指す remote と、base のブランチ
@@ -242,14 +254,16 @@ async function checkPushes($: EngineInterface, pushes: Push[], signal: AbortSign
   const cache: PushCache = { prs: new Map(), remotes: new Map() }
   const details: string[] = []
   const skips: Skip[] = []
+  const plans: string[] = []
   for (const push of pushes) {
     const v = await checkPush($, push, cache, signal)
     if (v === undefined) continue
     if (v.status !== 'ok') return v
     details.push(v.detail)
     skips.push(...(v.skips ?? []))
+    plans.push(...(v.plans ?? []))
   }
-  return details.length > 0 ? { status: 'ok', detail: details.join('; '), skips } : undefined
+  return details.length > 0 ? { status: 'ok', detail: details.join('; '), skips, plans } : undefined
 }
 
 // push 1 つ分。push 先のブランチに開いている PR があれば、push するコミットで PR の内容を判定する。
@@ -284,6 +298,7 @@ async function checkPush($: EngineInterface, push: Push, cache: PushCache, signa
 
   const details: string[] = []
   const skips: Skip[] = []
+  const plans: string[] = []
   for (const { ref, pr } of targets) {
     const head = await firstCommit($, root, [ref.src])
     if (head === undefined) throw new CheckFailed(`could not resolve the commit to push (${ref.src})`)
@@ -295,8 +310,9 @@ async function checkPush($: EngineInterface, push: Push, cache: PushCache, signa
     if (v.status !== 'ok') return v
     details.push(`for PR #${pr.number} (${ref.dst}), ${v.detail}`)
     skips.push(...(v.skips ?? []))
+    plans.push(...(v.plans ?? []))
   }
-  return details.length > 0 ? { status: 'ok', detail: details.join('; '), skips } : undefined
+  return details.length > 0 ? { status: 'ok', detail: details.join('; '), skips, plans } : undefined
 }
 
 // push 先が、今のブランチや設定(upstream・pushRemote など)で決まる push か。
@@ -327,7 +343,10 @@ async function check($: EngineInterface, root: string, base: string, head: strin
     return { status: 'ok', detail: `the user already chose to go ahead without a full check for commit ${short} against ${base}, so it was not checked again` }
   }
 
-  const planKey = branch === undefined || branch === '' ? undefined : `${root}:${base}:${branch}`
+  // 問いへの答えは PR ごとに覚える。同じブランチ名で何度も出す PR(develop → main など)を別のものとして扱うため、
+  // base との分岐点(merge-base)もキーに入れる。PR の間は、base を取り込まないかぎり変わらない
+  const mergeBase = branch === undefined || branch === '' ? undefined : await git($, ['merge-base', base, head], root)
+  const planKey = mergeBase === undefined || mergeBase === '' ? undefined : `${PLAN_PREFIX}${root}:${base}:${branch}:${mergeBase}`
   const v = await compare($, root, base, head, { key: skipKey, head }, planKey, signal)
   if (v.status === 'ok' && v.checked) {
     // 記録できなくても判定結果は変えない(次回また判定するだけ)
@@ -336,13 +355,19 @@ async function check($: EngineInterface, root: string, base: string, head: strin
     } catch {}
   }
   if (v.status !== 'ok') return v
-  return v.skip === undefined ? { status: 'ok', detail: v.detail } : { status: 'ok', detail: v.detail, skips: [v.skip] }
+  return {
+    status: 'ok',
+    detail: v.detail,
+    ...(v.skip !== undefined ? { skips: [v.skip] } : {}),
+    ...(v.plan !== undefined ? { plans: [v.plan] } : {}),
+  }
 }
 
 // 判定する差分のかたまり。files は含まれるファイル
 type Piece = { files: string[]; diff: string }
 // ok の skip は、ユーザーが先に確認せずに進めることを選び、ずれがなかったときの記録先(コマンドが実行されたら記録する)
-type Compared = { status: 'ok'; detail: string; checked: boolean; skip?: Skip } | Extract<Verdict, { status: 'drift' }>
+// plan は、差分が大きいときの問いへの答えを覚えた(または使った)キー
+type Compared = { status: 'ok'; detail: string; checked: boolean; skip?: Skip; plan?: string } | Extract<Verdict, { status: 'drift' }>
 
 // check の本体。checked は、モデルで判定してずれがなかったか(差分やドキュメントがなくて通したときは false)。
 // skip は、差分が大きすぎて判定しきれなかったときに、ユーザーが続けることを選んだら記録する先
@@ -404,6 +429,8 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   const parts = packPieces(files.pieces.filter(p => p.diff.length <= budget), budget)
   // 確認なしで判定する回数を超えるなら、判定を始める前に、全部判定するかをユーザーに聞く
   const plan = parts.length > MAX_PARTS ? await planParts($, parts.length, planKey) : { limit: MAX_PARTS, agreed: false, remembered: false }
+  // 答えを覚えた(または使った)キー。コマンドが拒否されたら忘れる
+  const planUsed = plan !== 'cancel' && parts.length > MAX_PARTS && planKey !== undefined ? planKey : undefined
   if (plan === 'cancel') {
     const err = new CheckFailed(`the diff needs ${parts.length} parts to check in full, and the user chose not to check it`, [SPLIT_PR, DISABLE])
     err.declined = true
@@ -444,6 +471,7 @@ async function compare($: EngineInterface, root: string, base: string, head: str
       unchecked,
     )
     if (!transient) err.skip = skip
+    if (planUsed !== undefined) err.plans = [planUsed]
     throw err
   }
 
@@ -454,11 +482,11 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   if (leftOver.length > 0) {
     const when = plan.remembered ? 'earlier for this pull request' : 'beforehand'
     const checked = `checked ${judged.length} of the ${parts.length} parts of the diff ${base}...${short}${left} against ${selected.length} of ${docs.length} documents and found no mismatch there. The user chose ${when} to go ahead without checking the other ${parts.length - judged.length} parts (${leftOver.length} files): ${listFiles(leftOver)}`
-    return { status: 'ok', detail: checked, checked: false, skip }
+    return { status: 'ok', detail: checked, checked: false, skip, ...(planUsed !== undefined ? { plan: planUsed } : {}) }
   }
   const chosen = plan.remembered ? ', as the user chose earlier for this pull request to check all of it' : ''
   const checked = `checked the diff ${base}...${short}${how}${left}${chosen} against ${selected.length} of ${docs.length} documents and found no mismatch between the implementation and the documentation`
-  return { status: 'ok', detail: checked, checked: true }
+  return { status: 'ok', detail: checked, checked: true, ...(planUsed !== undefined ? { plan: planUsed } : {}) }
 }
 
 // 分けた差分を、CONCURRENCY 回ずつ同時に判定する。結果は回の順に返す。
@@ -551,17 +579,20 @@ async function judgeParts(
 // remembered は同じ PR で以前に選んだ答えに従ったか
 type Plan = { limit: number; agreed: boolean; remembered: boolean }
 type PlanChoice = 'all' | 'some'
+// 覚えておく答え。parts は答えたときに要った判定の回数
+type KeptPlan = { choice: PlanChoice; parts: number }
 
 // 確認なしで判定する回数を超えるとき、判定を始める前にどこまで判定するかをユーザーに聞く。
 // 「全部判定する」「確認せずに進める」の答えは PR(planKey)ごとに覚え、同じ PR では聞き直さない
-// (ずれを直して push し直すたびに同じ問いが出ないように)。「中止する」は覚えない。
-// 答えられない(-p 実行・閉じた)ときは、確認なしの回数だけ判定し、残りは今までどおり判定の後で聞く
+// (ずれを直して push し直すたびに同じ問いが出ないように)。ただし、答えたときより回数が増え、
+// 確認しない分が増えるとき(「確認せずに進める」、または「全部判定する」で上限を超えるようになったとき)は聞き直す。
+// 「中止する」は覚えない。答えられない(-p 実行・閉じた)ときは、確認なしの回数だけ判定し、残りは今までどおり判定の後で聞く
 async function planParts($: EngineInterface, n: number, planKey: string | undefined): Promise<Plan | 'cancel'> {
   const fallback = { limit: MAX_PARTS, agreed: false, remembered: false }
   const planOf = (choice: PlanChoice, remembered: boolean): Plan =>
     choice === 'all' ? { limit: Math.min(n, MAX_PARTS_ALL), agreed: false, remembered } : { limit: MAX_PARTS, agreed: true, remembered }
   const earlier = planKey === undefined ? undefined : await recallPlan($, planKey)
-  if (earlier !== undefined) return planOf(earlier, true)
+  if (earlier !== undefined && !leavesMoreUnchecked(earlier, n)) return planOf(earlier.choice, true)
   const lang = await uiLang($)
   const text = UI_TEXT[lang]
   const all = text.checkAll(n, MAX_PARTS_ALL)
@@ -574,37 +605,49 @@ async function planParts($: EngineInterface, n: number, planKey: string | undefi
   }
   const choice: PlanChoice | undefined = answer === all ? 'all' : answer === some ? 'some' : undefined
   if (choice !== undefined) {
-    if (planKey !== undefined) await keepPlan($, planKey, choice)
+    if (planKey !== undefined) await keepPlan($, planKey, { choice, parts: n })
     return planOf(choice, false)
   }
   if (answer === text.cancel) return 'cancel'
   return fallback
 }
 
-// PR ごとの答えは、1 つのキーに新しい順で PLANS_KEPT 件まで持つ(PR が閉じたことはわからないので、古いものから捨てる)
-const PLANS_KEY = 'plans'
+// 答えたときより、確認しないまま進める分が増えるか
+function leavesMoreUnchecked(kept: KeptPlan, n: number): boolean {
+  if (n <= kept.parts) return false
+  return kept.choice === 'some' || n > MAX_PARTS_ALL
+}
+
+// PR ごとの答えは、PR ごとのキー(PLAN_PREFIX で始まる)に持つ。PR が閉じたことはわからないので、
+// 新しく覚えるときに、古いものから捨てて PLANS_KEPT 件までにする(キーは覚えた順に並ぶ)
+const PLAN_PREFIX = 'plan:'
 const PLANS_KEPT = 50
-type KeptPlan = { key: string; choice: PlanChoice }
 
-async function keptPlans($: EngineInterface): Promise<KeptPlan[]> {
+async function recallPlan($: EngineInterface, key: string): Promise<KeptPlan | undefined> {
   try {
-    const v = await $.store.get(PLANS_KEY)
-    return Array.isArray(v) ? v.filter((p): p is KeptPlan => typeof p?.key === 'string' && (p.choice === 'all' || p.choice === 'some')) : []
-  } catch {
-    return []
-  }
-}
-
-async function recallPlan($: EngineInterface, key: string): Promise<PlanChoice | undefined> {
-  return (await keptPlans($)).find(p => p.key === key)?.choice
-}
-
-// 覚えられなくても判定は続ける(次にまた聞くだけ)
-async function keepPlan($: EngineInterface, key: string, choice: PlanChoice): Promise<void> {
-  const plans = [{ key, choice }, ...(await keptPlans($)).filter(p => p.key !== key)].slice(0, PLANS_KEPT)
-  try {
-    await $.store.set(PLANS_KEY, plans)
+    const v = (await $.store.get(key)) as Partial<KeptPlan> | undefined
+    if ((v?.choice === 'all' || v?.choice === 'some') && typeof v.parts === 'number') return { choice: v.choice, parts: v.parts }
   } catch {}
+  return undefined
+}
+
+// 覚えられなくても判定は続ける(次にまた聞くだけ)。覚え直すときは、いったん消して新しいものとして並べる
+async function keepPlan($: EngineInterface, key: string, plan: KeptPlan): Promise<void> {
+  try {
+    await $.store.delete(key)
+    await $.store.set(key, plan)
+    const keys = (await $.store.keys()).filter(k => k.startsWith(PLAN_PREFIX))
+    for (const old of keys.slice(0, Math.max(0, keys.length - PLANS_KEPT))) await $.store.delete(old)
+  } catch {}
+}
+
+// コマンドがユーザーに拒否されたら、その判定で使った答えを忘れ、次は聞き直す(選び直せるように)
+async function forgetPlans($: EngineInterface, keys: string[]): Promise<void> {
+  for (const key of keys) {
+    try {
+      await $.store.delete(key)
+    } catch {}
+  }
 }
 
 function sizeOf(docs: Doc[]): number {
