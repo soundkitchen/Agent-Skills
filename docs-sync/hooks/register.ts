@@ -306,10 +306,15 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   const fits = (diff: string | typeof TRUNCATED): diff is string =>
     diff !== TRUNCATED && (diff.length + sizeOf(docs) <= PROMPT_BUDGET || diff.length <= PROMPT_BUDGET / 2)
   // 入らなければ、削除したファイルの中身を省いて取り直す。消えたことはヘッダー(deleted file mode)で分かり、
-  // 中身はドキュメントとのずれを見るのにほとんど要らない。入る差分は、判定の質を変えないようにそのまま使う
+  // 中身はドキュメントとのずれを見るのにほとんど要らない。入る差分は、判定の質を変えないようにそのまま使う。
+  // 削除がなければ同じ差分になるので、取り直さない
   if (!fits(whole)) {
-    whole = await gitOut($, ['diff', '--no-color', '--irreversible-delete', range], root)
-    if (whole === undefined) throw new CheckFailed(`git diff --irreversible-delete ${range} failed`, [RETRY])
+    const deleted = await git($, ['diff', '--name-only', '--diff-filter=D', range], root)
+    if (deleted === undefined) throw new CheckFailed(`git diff --diff-filter=D ${range} failed`, [RETRY])
+    if (deleted.trim() !== '') {
+      whole = await gitOut($, ['diff', '--no-color', '--irreversible-delete', range], root)
+      if (whole === undefined) throw new CheckFailed(`git diff --irreversible-delete ${range} failed`, [RETRY])
+    }
   }
 
   // 実装を読む判定なので、作業中のセッションと同じモデルで見る

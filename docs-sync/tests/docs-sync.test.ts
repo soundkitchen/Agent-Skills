@@ -34,7 +34,7 @@ function configOf(env: Record<string, string> | undefined, key: string): string 
 // unfetched なら upstream/main はまだ fetch していない。partial は partial clone の remote の名前
 // files はファイルごとの差分(差分全体はそれをつなげたもの)。binary はバイナリ、generated は linguist-generated のファイル。
 // truncated なら、差分全体の出力が 4 MiB を超えて切れる。unreadable はファイルごとの差分を取れないファイル
-// deleted は削除したファイルで、--irreversible-delete の差分ではヘッダーだけになる
+// deleted は削除したファイルで、--irreversible-delete の差分ではヘッダーだけになる。leanFails なら、その差分全体を取れない
 // remoteHeads は <remote>/HEAD が指すブランチ(省略すると origin だけ main)、refs はほかに解決できる ref とそのコミット
 // git は SUBCOMMAND_OFF を外して calls.git に記録する(GIT_NO_LAZY_FETCH 付きなら calls.noLazy にも)。
 // fsmonitor・外部 diff・textconv を止めていない git と gh は失敗させ、calls.unsafe に記録する。
@@ -59,6 +59,7 @@ function world(
     truncated?: boolean
     unreadable?: string[]
     deleted?: string[]
+    leanFails?: boolean
     remoteHeads?: Record<string, string>
     refs?: Record<string, string>
     // モデルの出力の上限。これを超える maxTokens の呼び出しは拒否する
@@ -157,6 +158,7 @@ function world(
     if (whole !== null) {
       if (opts.truncated === true) return { value: { ...ok('+ cut').value, isStdoutTruncated: true } }
       const lean = whole[1] !== undefined
+      if (lean && opts.leanFails === true) return fail
       if (opts.files !== undefined) return ok(Object.keys(opts.files).map(f => fileDiff(f, lean)).join(''))
       return ok(opts.diff ?? '+ renamed --fast to --quick\n')
     }
@@ -171,6 +173,7 @@ function world(
       return ok(paths.flatMap(f => [f, 'linguist-generated', generated(f), f, 'linguist-vendored', 'unspecified']).join('\0') + '\0')
     }
     if (/^diff --name-only \S+\.\.\.\w+$/.test(sub)) return ok('src/cli.ts\n')
+    if (/^diff --name-only --diff-filter=D \S+\.\.\.\w+$/.test(sub)) return ok((opts.deleted ?? []).map(f => `${f}\n`).join(''))
     if (sub.startsWith('ls-tree -r --name-only')) return ok([...Object.keys(docs), 'src/cli.ts'].join('\n') + '\n')
     if (plain[0] === 'show') {
       const path = plain[1]!.replace(/^\w+:/, '')
@@ -573,6 +576,8 @@ describe('docs-sync on a large diff', () => {
     expect(r.context?.[0]).toContain('in 2 parts')
     // 差分全体を取れているので、ファイルごとに git diff を実行し直さない
     expect(calls.git.some(g => g.includes(':(literal)'))).toBe(false)
+    // 削除したファイルがないので、中身を省いた差分を取り直さない
+    expect(calls.git.some(g => g.includes('--irreversible-delete'))).toBe(false)
   })
 
   test('splits a diff just under the budget instead of leaving no room for the documents', async ($, on) => {
@@ -639,6 +644,20 @@ describe('docs-sync on a large diff', () => {
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(prompts[0]).toContain('- export const fast = true')
     expect(calls.git.some(g => g.includes('--irreversible-delete'))).toBe(false)
+  })
+
+  test('tells Claude to run again when the diff without the contents of deleted files cannot be taken', async ($, on) => {
+    const calls = world(on, {
+      files: { 'src/old.ts': big('old', 400_000) },
+      deleted: ['src/old.ts'],
+      leanFails: true,
+      model: OK,
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual([])
+    expect(calls.model).toBe(0)
+    expect(r.deny).toContain(`git diff --irreversible-delete origin/main...${HEAD} failed`)
+    expect(r.deny).toContain('Run gh pr create again')
   })
 
   test('leaves out the contents of deleted files when it takes the diff file by file', async ($, on) => {
