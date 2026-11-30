@@ -1028,9 +1028,9 @@ describe('docs-sync on a large diff', () => {
     })
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(shown).toEqual([
-      'docs-sync: 差分を分けて確認しています(2 回中 0 回が完了)',
-      'docs-sync: 差分を分けて確認しています(2 回中 1 回が完了)',
-      'docs-sync: 差分を分けて確認しています(2 回中 2 回が完了)',
+      '差分を分けて確認しています(2 回中 0 回が完了)',
+      '差分を分けて確認しています(2 回中 1 回が完了)',
+      '差分を分けて確認しています(2 回中 2 回が完了)',
       undefined,
     ])
   })
@@ -1044,9 +1044,9 @@ describe('docs-sync on a large diff', () => {
     })
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(shown).toEqual([
-      'docs-sync: checking the diff in parts (0 of 2 done)',
-      'docs-sync: checking the diff in parts (1 of 2 done)',
-      'docs-sync: checking the diff in parts (2 of 2 done)',
+      'checking the diff in parts (0 of 2 done)',
+      'checking the diff in parts (1 of 2 done)',
+      'checking the diff in parts (2 of 2 done)',
       undefined,
     ])
   })

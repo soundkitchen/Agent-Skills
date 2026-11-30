@@ -30,11 +30,12 @@ const SKIP_FILE =
 
 // ユーザーに見せる文言の言語。language 設定が日本語なら日本語、それ以外(未設定を含む)は英語
 type Lang = 'ja' | 'en'
-// ユーザーに見せる文言(操作ごとの問いと選択肢は Action の ask・proceed)
+// ユーザーに見せる文言(操作ごとの問いと選択肢は Action の ask・proceed)。
+// progress は $.ui.status に出す。Claude Code がプラグイン名を前に付けて表示するので、docs-sync: は付けない
 const UI_TEXT = {
   ja: {
     cancel: '中止する',
-    progress: (done: number, n: number) => `docs-sync: 差分を分けて確認しています(${n} 回中 ${done} 回が完了)`,
+    progress: (done: number, n: number) => `差分を分けて確認しています(${n} 回中 ${done} 回が完了)`,
     failed: (reason: string, ask: string) => `docs-sync: 実装とドキュメントの差異を確認できませんでした(${reason})。${ask}`,
     failedFiles: (reason: string, files: string[], ask: string) =>
       `docs-sync: 差分が大きく、一部のファイルで実装とドキュメントの差異を確認できませんでした(${reason})。確認できなかったファイル: ${listFiles(files, n => ` ほか ${n} 件`)}。${ask}`,
@@ -47,7 +48,7 @@ const UI_TEXT = {
   },
   en: {
     cancel: 'Cancel',
-    progress: (done: number, n: number) => `docs-sync: checking the diff in parts (${done} of ${n} done)`,
+    progress: (done: number, n: number) => `checking the diff in parts (${done} of ${n} done)`,
     failed: (reason: string, ask: string) => `docs-sync: could not check the documentation against the implementation (${reason}). ${ask}`,
     failedFiles: (reason: string, files: string[], ask: string) =>
       `docs-sync: the diff is large, and some files could not be checked against the documentation (${reason}). Files not checked: ${listFiles(files)}. ${ask}`,
