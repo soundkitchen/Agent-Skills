@@ -133,7 +133,7 @@ Post to the PR only when `--comment` is in effect for the review (from the defau
 
 With `--comment`, two things are posted:
 
-- **code-review's own posts**: the findings as inline comments (and a summary, if code-review posts one). Leave these entirely to code-review
+- **code-review's own posts**: the findings as inline comments (and a summary, if code-review posts one). Leave these entirely to code-review. If some of them could not be posted (e.g. a permission rule denied the command, which can happen when the comment text happens to match a rule), do not retry them in another way; put those findings in the result comment instead
 - **The result comment**, posted by this session after every review (the first review and every re-review, with or without findings), so that the PR shows which commit was reviewed and whether it is LGTM, even when code-review posts nothing. Requesters and the next sessions read it to know where the review stands. The reviewer and the PR author often use the same GitHub account, so a GitHub approval is not possible; this comment takes its place
 
 Post the result comment with `gh pr comment <n> --repo <owner>/<repo> --body-file -` (the PR's repository, as in step 1 of "When a review request arrives"). Write it in the specified language, shorter than the reply:
@@ -141,7 +141,7 @@ Post the result comment with `gh pr comment <n> --repo <owner>/<repo> --body-fil
 - First line: exactly `<!-- you-are-a-reviewer:result -->`. This marker does not show on GitHub, and it does not depend on the language. Readers such as catch-up find result comments by it, since the reviewer and the author often use the same account and the author's comments may also mention LGTM. Since anyone who can comment can write the marker, readers trust only result comments from the repository's owner, members, or collaborators, or from their own `gh` account. So post it from an account that can write to the repository (usually the user's own); from another account that is not a collaborator (e.g. a bot), readers report it as untrusted
 - Next line: that it comes from the reviewer session, and the summary (e.g. LGTM, the number of findings, or how many of the previous findings were resolved)
 - The PR head commit that was reviewed. Put the full SHA so that a reader can tell whether commits were pushed after it
-- For a first review with findings: that the findings are in code-review's comments, and that it is not LGTM
+- For a first review with findings: that the findings are in code-review's comments, and that it is not LGTM. Write out in full any findings that code-review could not post (see above)
 - For a re-review: the status of each open point, one line each (resolved, partially resolved, not resolved, not fixed (agreed)), and any problems introduced by the fixes
 - Whether it is LGTM. Say LGTM only when the reply says LGTM
 
