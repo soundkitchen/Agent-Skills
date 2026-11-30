@@ -17,7 +17,7 @@ const MAX_PARTS_ALL = 20
 // 差分を分けて判定するときに、同時に呼ぶ数。多いほど待ち時間は短いが、レート制限にかかりやすい
 const CONCURRENCY = 3
 // 時間が経てば解消しうる失敗(レート制限・混雑・サーバーの失敗)で、分けた 1 回分を呼び直す回数の上限。
-// $.clock で待つと hook の持ち時間(10 秒)を使うので、待たずに待ち行列の最後に戻し、ほかの回を呼んでいる間に間を空ける
+// $.clock で待つと hook の持ち時間(10 秒)を使うので、待たずに待ち行列の最後に戻し、ほかの回の呼び出しが終わるまで間を空ける
 const MAX_RETRIES = 2
 // 呼び直す API の失敗の種類
 const RETRYABLE_ERRORS = new Set(['rate_limit', 'overloaded', 'server_error'])
@@ -454,8 +454,9 @@ async function compare($: EngineInterface, root: string, base: string, head: str
 }
 
 // 分けた差分を、CONCURRENCY 回ずつ同時に判定する。結果は回の順に返す。
-// 時間が経てば解消しうる失敗の回は、待ち行列の最後に戻して MAX_RETRIES 回まで呼び直す(ほかの回の呼び出しの間に間が空く)。
-// 判定の失敗(CheckFailed)でない例外は、残りの呼び出しを止めてから投げ直す
+// 時間が経てば解消しうる失敗の回は、待ち行列の最後に戻し、ほかの回の呼び出しが 1 つ終わるのを待ってから呼び直す
+// (1 回分につき MAX_RETRIES 回まで)。待つ相手がいない(ほかに呼び出し中の回がない)ときは、すぐに 1 回だけ呼び直す。
+// 判定の失敗(CheckFailed)でない例外は、残りの回を止めてから投げ直す
 async function judgeParts(
   $: EngineInterface,
   model: string,
@@ -464,33 +465,63 @@ async function judgeParts(
   changed: string,
   signal: AbortSignal,
 ): Promise<({ findings: Finding[] } | { failure: string })[]> {
+  type Job = { i: number; tries: number; immediate: boolean; after?: Promise<void> }
   const results: ({ findings: Finding[] } | { failure: string })[] = []
-  const queue = parts.map((_, i) => ({ i, tries: 0 }))
+  const queue: Job[] = parts.map((_, i) => ({ i, tries: 0, immediate: false }))
   const stop = new AbortController()
   const onAbort = () => stop.abort()
   signal.addEventListener('abort', onAbort)
   if (signal.aborted) stop.abort()
+  // crashed は、想定外の例外で止めたこと。それ以降は回を取らず、進み具合も出さない
+  let crashed = false
   const text = parts.length > 1 ? UI_TEXT[await uiLang($)] : undefined
   let done = 0
   const progress = () => {
-    if (text !== undefined) showStatus($, text.progress(done, parts.length))
+    if (text !== undefined && !crashed) showStatus($, text.progress(done, parts.length))
   }
+  // 呼び出し中の数と、次に呼び出しが終わるのを待つもの
+  let inFlight = 0
+  let waiters: (() => void)[] = []
+  const nextSettled = () => new Promise<void>(resolve => waiters.push(resolve))
   // 呼び直す回を戻した worker は、そのまま次を取るので、戻した回が取り残されることはない
   const worker = async () => {
-    for (let job = queue.shift(); job !== undefined; job = queue.shift()) {
+    for (let job = queue.shift(); job !== undefined && !crashed; job = queue.shift()) {
+      if (job.after !== undefined) await job.after
+      if (crashed) break
       const part = parts[job.i]!
       // 1 回で済むなら、分けていることは伝えない(ほかのファイルについての指摘を控えさせないため)
       const context = parts.length > 1 ? { index: job.i + 1, count: parts.length, changed } : undefined
+      let outcome: { findings: Finding[] } | { error: unknown }
+      inFlight += 1
       try {
-        results[job.i] = { findings: await judge($, model, docs, part.diff, stop.signal, context) }
+        outcome = { findings: await judge($, model, docs, part.diff, stop.signal, context) }
       } catch (err) {
+        outcome = { error: err }
+      } finally {
+        inFlight -= 1
+        const settled = waiters
+        waiters = []
+        for (const resolve of settled) resolve()
+      }
+      if ('findings' in outcome) {
+        results[job.i] = outcome
+      } else {
+        const err = outcome.error
         if (!(err instanceof CheckFailed)) {
+          crashed = true
           stop.abort()
           throw err
         }
         if (err.retryable === true && job.tries < MAX_RETRIES && !stop.signal.aborted) {
-          queue.push({ i: job.i, tries: job.tries + 1 })
-          continue
+          // ほかに呼び出し中の回があれば、それが終わるまで間を空ける。なければ、すぐに呼び直せるのは 1 回だけ
+          if (inFlight > 0) {
+            queue.push({ i: job.i, tries: job.tries + 1, immediate: job.immediate, after: nextSettled() })
+            continue
+          }
+          if (!job.immediate) {
+            queue.push({ i: job.i, tries: job.tries + 1, immediate: true })
+            continue
+          }
         }
         results[job.i] = { failure: err.message }
       }

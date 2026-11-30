@@ -19,6 +19,8 @@ type Model = (
 ) => ({ text: string } | { reason: 'empty-reply' | 'aborted' } | { reason: 'api-error'; error: ModelApiError; status: number | null }) & {
   outputTokens?: number
   elapsed?: number
+  // この呼び出しが返るまでの実時間(ミリ秒)。省略すると modelDelayMs
+  delayMs?: number
 }
 // PR の head のリポジトリは、owner を省略すると o/r。PR を出した先のリポジトリは o/r
 type Pr = { number: number; state: string; baseRefName: string; headRefName: string; owner?: string }
@@ -205,9 +207,10 @@ function world(
     calls.models.push(e.model)
     calls.inFlight += 1
     calls.maxInFlight = Math.max(calls.maxInFlight, calls.inFlight)
-    if (opts.modelDelayMs !== undefined) await new Promise<void>(resolve => timer(resolve, opts.modelDelayMs))
-    calls.inFlight -= 1
     const r = opts.model(e.prompt)
+    const delay = r.delayMs ?? opts.modelDelayMs
+    if (delay !== undefined) await new Promise<void>(resolve => timer(resolve, delay))
+    calls.inFlight -= 1
     if (r.elapsed !== undefined) await clock?.set(clock.now() + r.elapsed)
     const output = r.outputTokens ?? 0
     const usage = { input_tokens: 0, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
@@ -1019,7 +1022,11 @@ describe('docs-sync on a large diff', () => {
     let failed = 0
     const calls = world(on, {
       files: manyFiles(3),
-      model: prompt => (partOf(prompt) === '1' && failed++ < 2 ? { reason: 'api-error', error: 'rate_limit', status: 429 } : { text: '{"status":"ok"}' }),
+      // 1 回目の失敗では、ほかの回の呼び出しが終わるのを待ち、2 回目の失敗では待つ相手がいないので、すぐに呼び直す
+      model: prompt =>
+        partOf(prompt) === '1' && failed++ < 2
+          ? { reason: 'api-error', error: 'rate_limit', status: 429, delayMs: 5 }
+          : { text: '{"status":"ok"}', delayMs: partOf(prompt) === '1' ? 0 : 20 },
     })
     const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(calls.ran).toEqual(['gh pr create --fill'])
@@ -1027,10 +1034,42 @@ describe('docs-sync on a large diff', () => {
     expect(r.context?.[0]).toContain('in 3 parts')
   })
 
+  test('calls a part again only after another call ends, not at once', async ($, on) => {
+    // 呼び出しのたびに、その回と、そのとき呼び出し中の数(自分を含む)を記録する
+    const log: string[] = []
+    let failed = 0
+    const calls = world(on, {
+      files: manyFiles(2),
+      model: prompt => {
+        log.push(`part ${partOf(prompt)} with ${calls.inFlight} in flight`)
+        if (partOf(prompt) === '2') return { text: '{"status":"ok"}', delayMs: 20 }
+        return failed++ < 1 ? { reason: 'api-error', error: 'rate_limit', status: 429, delayMs: 5 } : { text: '{"status":"ok"}' }
+      },
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    // 1 回目の呼び直しは、2 回目の呼び出しが終わってから(呼び出し中は自分だけ)
+    expect(log).toEqual(['part 1 with 1 in flight', 'part 2 with 2 in flight', 'part 1 with 1 in flight'])
+    expect(r.context?.[0]).toContain('in 2 parts')
+  })
+
+  test('calls a part again at once only one time when no other call is running', async ($, on) => {
+    // lock ファイルを外すと 1 回分に入るので、呼び直しを待つ相手がいない
+    const calls = world(on, {
+      files: { 'package-lock.json': big('lock', 400_000), 'src/cli.ts': section('src/cli.ts', '+ renamed --fast to --quick\n') },
+      model: () => ({ reason: 'api-error', error: 'overloaded', status: 529 }),
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.model).toBe(2)
+    expect(r.deny).toContain('api-error: overloaded (529)')
+  })
+
   test('gives up on a part after calling it again twice, and tells which API error it was', async ($, on) => {
     const calls = world(on, {
       files: manyFiles(3),
-      model: prompt => (partOf(prompt) === '2' ? { reason: 'api-error', error: 'overloaded', status: 529 } : { text: '{"status":"ok"}' }),
+      // ほかの回の呼び出しが終わるのを待ってから呼び直せるよう、ほかの回は時間をかける
+      model: prompt =>
+        partOf(prompt) === '2' ? { reason: 'api-error', error: 'overloaded', status: 529 } : { text: '{"status":"ok"}', delayMs: 10 },
     })
     const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(calls.ran).toEqual([])
