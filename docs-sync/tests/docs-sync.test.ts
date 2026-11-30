@@ -70,6 +70,8 @@ function world(
     clockFails?: boolean
     // settings の language(省略すると未設定)
     language?: string
+    // 最初のこの回数の Bash の実行を、権限の確認でユーザーが拒否したものとして deny で返す
+    deniedRuns?: number
     model: Model
   },
 ) {
@@ -200,7 +202,12 @@ function world(
       : { value: { isAnswered: false, reason: r.reason, usage } }
   })
 
+  let denied = 0
   on('tool.call', { tool: 'Bash' }, async ($, e) => {
+    if (denied < (opts.deniedRuns ?? 0)) {
+      denied += 1
+      return { deny: 'The user denied this command' }
+    }
     calls.ran.push(e.command)
     return { result: { stdout: 'ran', stderr: '' } }
   })
@@ -794,6 +801,38 @@ describe('docs-sync on a large diff', () => {
     expect(again.context?.[0]).toContain('already chose to go ahead')
   })
 
+  test('does not remember the choice to check 5 parts only when the command does not run', async ($, on) => {
+    const questions: string[] = []
+    const calls = world(on, { files: manyFiles(7), model: OK, deniedRuns: 1 })
+    answering(on, 'Check 5 parts only, and go ahead without checking the rest', questions)
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(r.deny).toBe('The user denied this command')
+    expect(calls.ran).toEqual([])
+
+    // 実行されなかったので、次はまた聞いて判定する
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    expect(questions.length).toBe(2)
+    expect(calls.model).toBe(10)
+  })
+
+  test('does not ask again about the parts the user chose not to check when other files cannot be checked', async ($, on) => {
+    const questions: string[] = []
+    const calls = world(on, { files: { ...manyFiles(7), 'src/huge.ts': big('huge', 310_000) }, model: OK })
+    on('tool.call', { tool: 'AskUserQuestion' }, async ($, e) => {
+      const question = e.questions[0]!.question
+      questions.push(question)
+      const answer = questions.length === 1 ? 'Check 5 parts only, and go ahead without checking the rest' : 'Create the PR anyway'
+      return { result: { questions: e.questions, answers: { [question]: answer } } }
+    })
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.model).toBe(5)
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    expect(questions[1]).toContain('src/huge.ts')
+    expect(questions[1]).not.toContain('src/f05.ts')
+    expect(questions[1]).not.toContain('only 5 are checked')
+  })
+
   test('blocks with the findings and the files left unchecked when the 5 parts find a drift', async ($, on) => {
     const questions: string[] = []
     const calls = world(on, { files: manyFiles(7), model: DRIFT })
@@ -842,6 +881,14 @@ describe('docs-sync on a large diff', () => {
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(calls.model).toBe(6)
     expect(questions).toEqual(['docs-sync: 差分が大きく、全部を確認するには 6 回の判定が要ります(1 回最大 10 分で、最悪 1 時間ほど)。どう進めますか?'])
+  })
+
+  test('rounds the worst wait up to the next half hour, so as not to show it shorter', async ($, on) => {
+    const questions: string[] = []
+    world(on, { files: manyFiles(7), model: OK })
+    answering(on, 'Cancel', questions)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(questions[0]).toContain('takes 7 checks (up to 10 minutes each, 1.5 hours at worst)')
   })
 
   test('puts the findings for the same document together and asks to apply them all when they come from different parts', async ($, on) => {

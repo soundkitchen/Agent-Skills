@@ -53,24 +53,27 @@ const UI_TEXT = {
   },
 } satisfies Record<Lang, unknown>
 
-// 判定 n 回分の最悪の待ち時間。1 時間未満は分、それ以上は 30 分単位の時間で表す
+// 判定 n 回分の最悪の待ち時間。1 時間未満は分、それ以上は 30 分単位の時間で表す(実際より短く見せないよう切り上げる)
 function duration(n: number, lang: Lang): string {
   const minutes = (n * JUDGE_TIMEOUT_MS) / 60_000
   if (minutes < 60) return lang === 'ja' ? `${minutes} 分` : `${minutes} minutes`
-  const hours = Math.round((minutes / 60) * 2) / 2
+  const hours = Math.ceil((minutes / 60) * 2) / 2
   return lang === 'ja' ? `${hours} 時間` : `${hours} hour${hours === 1 ? '' : 's'}`
 }
 
 // part は、差分を分けて判定したときに、その指摘が出た回(1 から)。1 回で判定したときはない
 type Finding = { doc: string; issue: string; fix: string; part?: number }
-// ok の detail は、通した理由を Claude に伝える文
+// ok の detail は、通した理由を Claude に伝える文。skips は、コマンドが実行されたら記録する、
+// ユーザーが確認せずに進めることを選んだコミット
 // drift の unchecked は、差分を分けて判定したときに判定できなかったファイル
 // split は、同じコマンドの中の mover のために判定できないので、分けて実行させる
 type Verdict =
-  | { status: 'ok'; detail: string }
+  | { status: 'ok'; detail: string; skips?: Skip[] }
   | { status: 'drift'; findings: Finding[]; unchecked: string[] }
   | { status: 'split'; mover: string }
 type Doc = { path: string; text: string }
+// ユーザーが確認せずに進めることを選んだコミットの記録先。key はリポジトリと base ごと
+type Skip = { key: string; head: string }
 // コマンドから読み取った PR 作成の内容
 // mover は、同じコマンドの中で先に実行される、読むだけでない git コマンド(`git commit` など)
 // repo は -R / --repo の指定(PR を出す先のリポジトリ)
@@ -116,12 +119,22 @@ const setHead = (remote: string): Hint => a =>
 class CheckFailed extends Error {
   hints: Hint[]
   files: string[]
-  skip?: { key: string; head: string }
+  skip?: Skip
   declined?: boolean
   constructor(message: string, hints: Hint[] = [], files: string[] = []) {
     super(message)
     this.hints = hints
     this.files = files
+  }
+}
+
+// 確認せずに進めることが選ばれたコミットを記録する。コマンドが実行されたときだけ呼ぶ
+// (止められたり拒否されたりしたら、次に実行したときにまた判定する)。記録できなくても続ける
+async function remember($: EngineInterface, skips: Skip[]): Promise<void> {
+  for (const skip of skips) {
+    try {
+      await $.store.set(skip.key, skip.head)
+    } catch {}
   }
 }
 
@@ -142,18 +155,18 @@ export const register: Register = on => {
       if (failed.declined === true || !(await confirmAfterFailure($, action, failed))) return { deny: failureDeny(action, reason, failed.hints) }
       const r = await next(e)
       // 差分が大きすぎて判定しきれなかったコミットで続けることを選び、コマンドが実行されたら、
-      // 同じ base ではもう判定しない(記録できなくても続ける)
-      if (failed.skip !== undefined && r.deny === undefined) {
-        try {
-          await $.store.set(failed.skip.key, failed.skip.head)
-        } catch {}
-      }
+      // 同じ base ではもう判定しない
+      if (r.deny === undefined) await remember($, failed.skip === undefined ? [] : [failed.skip])
       return withNote(r, failureNote(action, reason))
     }
 
     // 開いている PR がないブランチへの push は、判定しない(PR を作るときに判定する)
     if (verdict === undefined) return next(e)
-    if (verdict.status === 'ok') return withNote(await next(e), passNote(action, verdict.detail))
+    if (verdict.status === 'ok') {
+      const r = await next(e)
+      if (r.deny === undefined) await remember($, verdict.skips ?? [])
+      return withNote(r, passNote(action, verdict.detail))
+    }
     if (verdict.status === 'split') return { deny: splitDeny(action, verdict.mover) }
     return { deny: driftDeny(action, verdict.findings, verdict.unchecked) }
   }).catch(async ($, e, next) => {
@@ -214,13 +227,15 @@ async function checkPushes($: EngineInterface, pushes: Push[], signal: AbortSign
   // 開いている PR の一覧は、リポジトリごとに 1 回だけ問い合わせる
   const cache: PushCache = { prs: new Map(), remotes: new Map() }
   const details: string[] = []
+  const skips: Skip[] = []
   for (const push of pushes) {
     const v = await checkPush($, push, cache, signal)
     if (v === undefined) continue
     if (v.status !== 'ok') return v
     details.push(v.detail)
+    skips.push(...(v.skips ?? []))
   }
-  return details.length > 0 ? { status: 'ok', detail: details.join('; ') } : undefined
+  return details.length > 0 ? { status: 'ok', detail: details.join('; '), skips } : undefined
 }
 
 // push 1 つ分。push 先のブランチに開いている PR があれば、push するコミットで PR の内容を判定する。
@@ -254,6 +269,7 @@ async function checkPush($: EngineInterface, push: Push, cache: PushCache, signa
   if (targets.length > 0 && push.mover !== undefined) return { status: 'split', mover: push.mover }
 
   const details: string[] = []
+  const skips: Skip[] = []
   for (const { ref, pr } of targets) {
     const head = await firstCommit($, root, [ref.src])
     if (head === undefined) throw new CheckFailed(`could not resolve the commit to push (${ref.src})`)
@@ -264,8 +280,9 @@ async function checkPush($: EngineInterface, push: Push, cache: PushCache, signa
     const v = await check($, root, base, head, signal)
     if (v.status !== 'ok') return v
     details.push(`for PR #${pr.number} (${ref.dst}), ${v.detail}`)
+    skips.push(...(v.skips ?? []))
   }
-  return details.length > 0 ? { status: 'ok', detail: details.join('; ') } : undefined
+  return details.length > 0 ? { status: 'ok', detail: details.join('; '), skips } : undefined
 }
 
 // push 先が、今のブランチや設定(upstream・pushRemote など)で決まる push か。
@@ -302,16 +319,18 @@ async function check($: EngineInterface, root: string, base: string, head: strin
       await $.store.set(cacheKey, head)
     } catch {}
   }
-  return v.status === 'ok' ? { status: 'ok', detail: v.detail } : v
+  if (v.status !== 'ok') return v
+  return v.skip === undefined ? { status: 'ok', detail: v.detail } : { status: 'ok', detail: v.detail, skips: [v.skip] }
 }
 
 // 判定する差分のかたまり。files は含まれるファイル
 type Piece = { files: string[]; diff: string }
-type Compared = { status: 'ok'; detail: string; checked: boolean } | Extract<Verdict, { status: 'drift' }>
+// ok の skip は、ユーザーが先に確認せずに進めることを選び、ずれがなかったときの記録先(コマンドが実行されたら記録する)
+type Compared = { status: 'ok'; detail: string; checked: boolean; skip?: Skip } | Extract<Verdict, { status: 'drift' }>
 
 // check の本体。checked は、モデルで判定してずれがなかったか(差分やドキュメントがなくて通したときは false)。
 // skip は、差分が大きすぎて判定しきれなかったときに、ユーザーが続けることを選んだら記録する先
-async function compare($: EngineInterface, root: string, base: string, head: string, skip: { key: string; head: string }, signal: AbortSignal): Promise<Compared> {
+async function compare($: EngineInterface, root: string, base: string, head: string, skip: Skip, signal: AbortSignal): Promise<Compared> {
   const range = `${base}...${head}`
   const short = head.slice(0, 7)
   // 差分全体が 4 MiB を超えて切れたときも、ファイルごとに取り直して分けて判定する
@@ -401,12 +420,12 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   }
 
   if (findings.length > 0) return { status: 'drift', findings, unchecked: plan.agreed ? [...unchecked, ...leftOver] : unchecked }
+  // 先に確認せずに進めることが選ばれた回(agreed の leftOver)は、もう答えが出ているので、判定後の問いには並べない
   if (unchecked.length > 0) {
-    if (plan.agreed) unchecked.push(...leftOver)
     const why = [
       ...(tooLarge.length > 0 ? [`${tooLarge.length} too large to check on their own`] : []),
       ...(files.unreadable.length > 0 ? [`git diff failed for ${files.unreadable.length}`] : []),
-      ...(parts.length > plan.limit ? [`the diff needed ${parts.length} parts and only ${plan.limit} are checked`] : []),
+      ...(leftOver.length > 0 && !plan.agreed ? [`the diff needed ${parts.length} parts and only ${plan.limit} are checked`] : []),
       ...failures.map(f => `a part failed: ${f}`),
     ].join('; ')
     const rest = failures.length < judged.length ? ', and the rest has no mismatch' : ''
@@ -424,13 +443,10 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   const how = judged.length > 1 ? ` in ${judged.length} parts` : ''
   const left = files.skipped.size > 0 ? ` (leaving out ${files.skipped.size} files that do not affect the documentation, such as lock files)` : ''
   // 先に確認せずに進めることが選ばれた回が残っていれば、判定しきれていないので、通ったコミットとしては記録しない。
-  // 同じコミットでもう聞かないように、続けることを選んだコミットとして記録する(記録できなくても続ける)
+  // 同じコミットでもう聞かないように、コマンドが実行されたら、続けることを選んだコミットとして記録する
   if (leftOver.length > 0) {
-    try {
-      await $.store.set(skip.key, skip.head)
-    } catch {}
     const checked = `checked ${judged.length} of the ${parts.length} parts of the diff ${base}...${short}${left} against ${selected.length} of ${docs.length} documents and found no mismatch there. The user chose beforehand to go ahead without checking the other ${parts.length - judged.length} parts (${leftOver.length} files): ${listFiles(leftOver)}`
-    return { status: 'ok', detail: checked, checked: false }
+    return { status: 'ok', detail: checked, checked: false, skip }
   }
   const checked = `checked the diff ${base}...${short}${how}${left} against ${selected.length} of ${docs.length} documents and found no mismatch between the implementation and the documentation`
   return { status: 'ok', detail: checked, checked: true }
