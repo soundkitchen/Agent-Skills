@@ -155,6 +155,7 @@ function world(
     if (sub === 'config branch.fix/foo.merge') return ok(`refs/heads/${opts.upstream ?? 'fix/foo'}\n`)
     if (/^merge-base \S+ \w+$/.test(sub)) return ok(`${opts.mergeBase ?? 'base000'}\n`)
     // partial clone の remote は、fetch の行末に [blob:none] が付く
+    if (sub === 'remote') return ok(Object.keys(remotes).map(n => `${n}\n`).join(''))
     if (sub === 'remote -v') {
       return ok(Object.entries(remotes).map(([n, u]) => `${n}\t${u} (fetch)${opts.partial === n ? ' [blob:none]' : ''}\n${n}\t${u} (push)\n`).join(''))
     }
@@ -892,6 +893,20 @@ describe('docs-sync on a large diff', () => {
     await $.tool.call({ tool: 'Bash', command: 'git push origin fix/foo' })
     expect(questions.length).toBe(1)
     expect(calls.model).toBe(14)
+  })
+
+  test('uses the name of the branch itself in a fork, where it tracks the main of the fork and the base is upstream/main', async ($, on) => {
+    const questions: string[] = []
+    let drift = true
+    const calls = world(on, { files: manyFiles(7), remotes: FORK_REMOTES, upstream: 'main', model: prompt => (drift ? DRIFT(prompt) : OK(prompt)) })
+    answering(on, 'Check all of it', questions)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    drift = false
+    // PR のブランチを fix/foo と明示しても、同じ PR として聞かない
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --head fix/foo --fill' })
+    expect(questions.length).toBe(1)
+    expect(calls.model).toBe(14)
+    expect(calls.git).toContain(`diff --no-color upstream/main...${HEAD}`)
   })
 
   test('uses the name of the tracked branch for the pull request, so that a push to it does not ask again', async ($, on) => {

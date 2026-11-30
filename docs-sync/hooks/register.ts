@@ -214,17 +214,20 @@ async function checkPrCreate($: EngineInterface, pr: PrCreate, signal: AbortSign
 }
 
 // --head がないときの PR のブランチ。今のブランチが追跡しているブランチ(branch.<名前>.merge)の名前で、
-// push のときに PR の head と突き合わせる名前と同じになる。追跡していないとき、または base を追跡しているとき
-// (git switch -c feat origin/main など。追跡先は PR のブランチではない)は今のブランチ。detached なら不明
+// push のときに PR の head と突き合わせる名前と同じになる。追跡していないとき、または base と同じ名前のブランチを
+// 追跡しているとき(git switch -c feat origin/main など。fork の構成で base が upstream/main でも、自分の fork の
+// origin/main を追跡していれば同じ。追跡先は PR のブランチではない)は今のブランチ。detached なら不明
 async function upstreamBranch($: EngineInterface, root: string, base: string): Promise<string | undefined> {
   const current = await git($, ['symbolic-ref', '--short', '--quiet', 'HEAD'], root)
   if (current === undefined || current === '') return undefined
   const merge = await git($, ['config', `branch.${current}.merge`], root)
   if (merge === undefined || !merge.startsWith('refs/heads/')) return current
   const name = merge.slice('refs/heads/'.length)
-  const remote = await git($, ['config', `branch.${current}.remote`], root)
-  const tracked = remote === undefined || remote === '.' ? name : `${remote}/${name}`
-  return tracked === base || name === base ? current : name
+  // base は <remote>/<ブランチ> かローカルの <ブランチ>。remote の部分を外したブランチ名と比べる
+  const remotes = ((await git($, ['remote'], root)) ?? '').split('\n').filter(r => r !== '')
+  const remote = remotes.find(r => base.startsWith(`${r}/`))
+  const baseBranch = remote === undefined ? base : base.slice(remote.length + 1)
+  return name === baseBranch ? current : name
 }
 
 // PR を出す先のリポジトリ(fork の構成なら元のリポジトリ)を指す remote と、base のブランチ
