@@ -818,7 +818,7 @@ describe('docs-sync on a large diff', () => {
     expect(again.context?.[0]).toContain('already chose to go ahead')
   })
 
-  test('does not remember the choice to check 5 parts only when the command does not run', async ($, on) => {
+  test('does not skip the check of the commit when the command does not run', async ($, on) => {
     const questions: string[] = []
     const calls = world(on, { files: manyFiles(7), model: OK, deniedRuns: 1 })
     answering(on, 'Check 5 parts only, and go ahead without checking the rest', questions)
@@ -826,11 +826,59 @@ describe('docs-sync on a large diff', () => {
     expect(r.deny).toBe('The user denied this command')
     expect(calls.ran).toEqual([])
 
-    // 実行されなかったので、次はまた聞いて判定する
+    // 実行されなかったので、コミットは記録せず、次もまた判定する(問いへの答えは PR ごとに覚えているので聞かない)
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(calls.ran).toEqual(['gh pr create --fill'])
-    expect(questions.length).toBe(2)
+    expect(questions.length).toBe(1)
     expect(calls.model).toBe(10)
+  })
+
+  test('does not ask again for the same pull request after the user chose to check all of it and fixed a drift', async ($, on) => {
+    const questions: string[] = []
+    let drift = true
+    const calls = world(on, { files: manyFiles(7), model: prompt => (drift ? DRIFT(prompt) : OK(prompt)) })
+    answering(on, 'Check all of it', questions)
+    const blocked = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(blocked.deny).toContain('says --fast but the CLI now takes --quick')
+    expect(calls.model).toBe(7)
+
+    // ドキュメントを直してやり直す。同じ PR(ブランチ)なので聞かずに、全部を判定し直す
+    drift = false
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(questions.length).toBe(1)
+    expect(calls.model).toBe(14)
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    expect(r.context?.[0]).toContain('in 7 parts, as the user chose earlier for this pull request to check all of it')
+  })
+
+  test('uses the answer for the pull request when a push updates it', async ($, on) => {
+    const questions: string[] = []
+    let drift = true
+    const calls = world(on, { files: manyFiles(7), prs: [OPEN_PR], model: prompt => (drift ? DRIFT(prompt) : OK(prompt)) })
+    answering(on, 'Check 5 parts only, and go ahead without checking the rest', questions)
+    await $.tool.call({ tool: 'Bash', command: 'git push origin fix/foo' })
+    drift = false
+    const r = await $.tool.call({ tool: 'Bash', command: 'git push origin fix/foo' })
+    expect(questions.length).toBe(1)
+    expect(calls.model).toBe(10)
+    expect(r.context?.[0]).toContain('The user chose earlier for this pull request to go ahead without checking the other 2 parts')
+  })
+
+  test('asks again for another branch, and after the user cancelled', async ($, on) => {
+    const questions: string[] = []
+    world(on, { files: manyFiles(7), model: OK })
+    on('tool.call', { tool: 'AskUserQuestion' }, async ($, e) => {
+      const question = e.questions[0]!.question
+      questions.push(question)
+      return { result: { questions: e.questions, answers: { [question]: questions.length === 1 ? 'Cancel' : 'Check all of it' } } }
+    })
+    // 中止は覚えないので、同じブランチでもまた聞く
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(questions.length).toBe(2)
+    // 別のブランチの PR では、また聞く
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --head feature/x --fill' })
+    expect(questions.length).toBe(3)
   })
 
   test('does not ask again about the parts the user chose not to check when other files cannot be checked', async ($, on) => {
