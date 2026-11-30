@@ -1,9 +1,12 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
-import type { On } from 'claude-code'
+import type { ModelApiError, On } from 'claude-code'
 import { abortReason, ghRepoFlag, langOf, hostOf, joinDir, parseJson, parsePrCreate, parsePush, repoOf, splitCommand } from '../hooks/register.ts'
 
 // 区切りごとの単語だけを取り出す(置換の中は含めない)
 const wordsOf = (command: string) => splitCommand(command).map(s => s.words)
+
+// 実時間で待つ(型定義に DOM・Node の lib を入れていないので、globalThis から取る)
+const timer = (globalThis as unknown as { setTimeout: (fn: () => void, ms?: number) => unknown }).setTimeout
 
 const ROOT = '/repo'
 const HEAD = 'abc123'
@@ -11,7 +14,14 @@ const FEATURE_HEAD = 'f00d42'
 const SESSION_MODEL = 'claude-opus-5-5'
 
 // outputTokens は、出力したトークン数(省略時は 0)。elapsed は、呼び出しにかかる時間(ミリ秒、省略時は 0)で、その分だけ時計を進めてから返す
-type Model = (prompt: string) => ({ text: string } | { reason: 'empty-reply' | 'aborted' }) & { outputTokens?: number; elapsed?: number }
+type Model = (
+  prompt: string,
+) => ({ text: string } | { reason: 'empty-reply' | 'aborted' } | { reason: 'api-error'; error: ModelApiError; status: number | null }) & {
+  outputTokens?: number
+  elapsed?: number
+  // この呼び出しが返るまでの実時間(ミリ秒)。省略すると modelDelayMs
+  delayMs?: number
+}
 // PR の head のリポジトリは、owner を省略すると o/r。PR を出した先のリポジトリは o/r
 type Pr = { number: number; state: string; baseRefName: string; headRefName: string; owner?: string }
 // fork の構成。origin が自分の fork(me/r)、upstream が元のリポジトリ(o/r)
@@ -72,12 +82,14 @@ function world(
     language?: string
     // 最初のこの回数の Bash の実行を、権限の確認でユーザーが拒否したものとして deny で返す
     deniedRuns?: number
+    // モデルの呼び出しが返るまでの実時間(ミリ秒)。同時に呼んでいる数を calls.maxInFlight に記録するために使う
+    modelDelayMs?: number
     model: Model
   },
 ) {
   const remotes = opts.remotes ?? { origin: 'git@github.com:o/r.git', fork: 'https://github.com/me/r.git' }
   const docs = opts.docs ?? { 'README.md': '# Tool\n\nRun `tool --fast`.\n' }
-  const calls = { model: 0, models: [] as string[], maxTokens: [] as number[], systems: [] as string[], ran: [] as string[], git: [] as string[], gh: [] as string[], cwds: [] as string[], unsafe: [] as string[], noLazy: [] as string[] }
+  const calls = { model: 0, inFlight: 0, maxInFlight: 0, models: [] as string[], maxTokens: [] as number[], systems: [] as string[], ran: [] as string[], git: [] as string[], gh: [] as string[], cwds: [] as string[], unsafe: [] as string[], noLazy: [] as string[] }
   const remoteHeads = opts.remoteHeads ?? { origin: 'main' }
   // ファイル 1 つの差分。lean(--irreversible-delete)なら、削除したファイルはヘッダーだけになる
   const fileDiff = (f: string, lean: boolean) =>
@@ -193,13 +205,18 @@ function world(
     }
     calls.model += 1
     calls.models.push(e.model)
+    calls.inFlight += 1
+    calls.maxInFlight = Math.max(calls.maxInFlight, calls.inFlight)
     const r = opts.model(e.prompt)
+    const delay = r.delayMs ?? opts.modelDelayMs
+    if (delay !== undefined) await new Promise<void>(resolve => timer(resolve, delay))
+    calls.inFlight -= 1
     if (r.elapsed !== undefined) await clock?.set(clock.now() + r.elapsed)
     const output = r.outputTokens ?? 0
     const usage = { input_tokens: 0, output_tokens: output, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
-    return 'text' in r
-      ? { value: { isAnswered: true, text: r.text, usage } }
-      : { value: { isAnswered: false, reason: r.reason, usage } }
+    if ('text' in r) return { value: { isAnswered: true, text: r.text, usage } }
+    if (r.reason === 'api-error') return { value: { isAnswered: false, reason: r.reason, error: r.error, status: r.status, usage } }
+    return { value: { isAnswered: false, reason: r.reason, usage } }
   })
 
   let denied = 0
@@ -773,7 +790,7 @@ describe('docs-sync on a large diff', () => {
     const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(calls.ran).toEqual(['gh pr create --fill'])
     expect(calls.model).toBe(12)
-    expect(questions).toEqual(['docs-sync: the diff is large, and checking all of it takes 12 checks (up to 10 minutes each, 2 hours at worst). How do you want to go ahead?'])
+    expect(questions).toEqual(['docs-sync: the diff is large, and checking all of it takes 12 checks (up to 10 minutes each, 3 at a time, 40 minutes at worst). How do you want to go ahead?'])
     expect(r.context?.[0]).toContain('in 12 parts')
 
     // 全部判定して通ったコミットは、もう判定も質問もしない
@@ -870,7 +887,7 @@ describe('docs-sync on a large diff', () => {
     })
     const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(calls.model).toBe(20)
-    expect(questions[0]).toContain('takes 22 checks, but at most 20 can run (up to 10 minutes each, 3.5 hours at worst)')
+    expect(questions[0]).toContain('takes 22 checks, but at most 20 can run (up to 10 minutes each, 3 at a time, 1.5 hours at worst)')
     expect(questions[1]).toContain('the diff needed 22 parts and only 20 are checked')
     expect(questions[1]).toContain('src/f20.ts')
     expect(calls.ran).toEqual(['gh pr create --fill'])
@@ -883,15 +900,16 @@ describe('docs-sync on a large diff', () => {
     answering(on, '全部判定する', questions)
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(calls.model).toBe(6)
-    expect(questions).toEqual(['docs-sync: 差分が大きく、全部を確認するには 6 回の判定が要ります(1 回最大 10 分で、最悪 1 時間ほど)。どう進めますか?'])
+    expect(questions).toEqual(['docs-sync: 差分が大きく、全部を確認するには 6 回の判定が要ります(1 回最大 10 分で、3 回ずつ同時に判定するので、最悪 20 分ほど)。どう進めますか?'])
   })
 
   test('rounds the worst wait up to the next half hour, so as not to show it shorter', async ($, on) => {
     const questions: string[] = []
-    world(on, { files: manyFiles(7), model: OK })
+    world(on, { files: manyFiles(19), model: OK })
     answering(on, 'Cancel', questions)
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
-    expect(questions[0]).toContain('takes 7 checks (up to 10 minutes each, 1.5 hours at worst)')
+    // 3 回ずつで 7 巡、70 分
+    expect(questions[0]).toContain('takes 19 checks (up to 10 minutes each, 3 at a time, 1.5 hours at worst)')
   })
 
   test('puts the findings for the same document together and asks to apply them all when they come from different parts', async ($, on) => {
@@ -961,7 +979,12 @@ describe('docs-sync on a large diff', () => {
       return { value: undefined }
     })
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
-    expect(shown).toEqual(['docs-sync: 差分を分けて確認しています(1/2)', 'docs-sync: 差分を分けて確認しています(2/2)', undefined])
+    expect(shown).toEqual([
+      'docs-sync: 差分を分けて確認しています(2 回中 0 回が完了)',
+      'docs-sync: 差分を分けて確認しています(2 回中 1 回が完了)',
+      'docs-sync: 差分を分けて確認しています(2 回中 2 回が完了)',
+      undefined,
+    ])
   })
 
   test('shows the progress of the parts in English when the language setting is not set', async ($, on) => {
@@ -972,7 +995,106 @@ describe('docs-sync on a large diff', () => {
       return { value: undefined }
     })
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
-    expect(shown).toEqual(['docs-sync: checking the diff in parts (1/2)', 'docs-sync: checking the diff in parts (2/2)', undefined])
+    expect(shown).toEqual([
+      'docs-sync: checking the diff in parts (0 of 2 done)',
+      'docs-sync: checking the diff in parts (1 of 2 done)',
+      'docs-sync: checking the diff in parts (2 of 2 done)',
+      undefined,
+    ])
+  })
+
+  test('checks up to 3 parts at the same time, and puts the findings in the order of the parts', async ($, on) => {
+    const calls = world(on, {
+      files: manyFiles(5),
+      modelDelayMs: 5,
+      model: prompt => ({
+        text: JSON.stringify({ status: 'drift', findings: [{ doc: 'README.md', issue: `mismatch in part ${partOf(prompt)}`, fix: 'update it' }] }),
+      }),
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.model).toBe(5)
+    expect(calls.maxInFlight).toBe(3)
+    const order = [...(r.deny ?? '').matchAll(/mismatch in part (\d)/g)].map(m => m[1])
+    expect(order).toEqual(['1', '2', '3', '4', '5'])
+  })
+
+  test('calls a part again later when it fails for a rate limit, and passes when the call made again answers', async ($, on) => {
+    let failed = 0
+    const calls = world(on, {
+      files: manyFiles(3),
+      // 1 回目の失敗では、ほかの回の呼び出しが終わるのを待ち、2 回目の失敗では待つ相手がいないので、すぐに呼び直す
+      model: prompt =>
+        partOf(prompt) === '1' && failed++ < 2
+          ? { reason: 'api-error', error: 'rate_limit', status: 429, delayMs: 5 }
+          : { text: '{"status":"ok"}', delayMs: partOf(prompt) === '1' ? 0 : 20 },
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    expect(calls.model).toBe(5)
+    expect(r.context?.[0]).toContain('in 3 parts')
+  })
+
+  test('calls a part again only after another call ends, not at once', async ($, on) => {
+    // 呼び出しのたびに、その回と、そのとき呼び出し中の数(自分を含む)を記録する
+    const log: string[] = []
+    let failed = 0
+    const calls = world(on, {
+      files: manyFiles(2),
+      model: prompt => {
+        log.push(`part ${partOf(prompt)} with ${calls.inFlight} in flight`)
+        if (partOf(prompt) === '2') return { text: '{"status":"ok"}', delayMs: 20 }
+        return failed++ < 1 ? { reason: 'api-error', error: 'rate_limit', status: 429, delayMs: 5 } : { text: '{"status":"ok"}' }
+      },
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    // 1 回目の呼び直しは、2 回目の呼び出しが終わってから(呼び出し中は自分だけ)
+    expect(log).toEqual(['part 1 with 1 in flight', 'part 2 with 2 in flight', 'part 1 with 1 in flight'])
+    expect(r.context?.[0]).toContain('in 2 parts')
+  })
+
+  test('calls a part again at once only one time when no other call is running', async ($, on) => {
+    // lock ファイルを外すと 1 回分に入るので、呼び直しを待つ相手がいない
+    const calls = world(on, {
+      files: { 'package-lock.json': big('lock', 400_000), 'src/cli.ts': section('src/cli.ts', '+ renamed --fast to --quick\n') },
+      model: () => ({ reason: 'api-error', error: 'overloaded', status: 529 }),
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.model).toBe(2)
+    expect(r.deny).toContain('api-error: overloaded (529)')
+  })
+
+  test('gives up on a part after calling it again twice, and tells which API error it was', async ($, on) => {
+    const calls = world(on, {
+      files: manyFiles(3),
+      // ほかの回の呼び出しが終わるのを待ってから呼び直せるよう、ほかの回は時間をかける
+      model: prompt =>
+        partOf(prompt) === '2' ? { reason: 'api-error', error: 'overloaded', status: 529 } : { text: '{"status":"ok"}', delayMs: 10 },
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual([])
+    expect(calls.model).toBe(5)
+    expect(r.deny).toContain('a part failed: model call failed (api-error: overloaded (529))')
+    expect(r.deny).toContain('Run gh pr create again')
+  })
+
+  test('does not call a part again for an API error that does not clear on its own', async ($, on) => {
+    const calls = world(on, {
+      files: manyFiles(3),
+      model: prompt => (partOf(prompt) === '1' ? { reason: 'api-error', error: 'invalid_request', status: 400 } : { text: '{"status":"ok"}' }),
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.model).toBe(3)
+    expect(r.deny).toContain('api-error: invalid_request (400)')
+  })
+
+  test('calls once more at once when the only check fails for an overloaded API', async ($, on) => {
+    let failed = 0
+    const calls = world(on, { model: () => (failed++ < 1 ? { reason: 'api-error', error: 'overloaded', status: 529 } : { text: '{"status":"ok"}' }) })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    expect(calls.model).toBe(2)
+    expect(r.context?.[0]).toContain('found no mismatch')
   })
 
   test('checks the other parts when one part fails', async ($, on) => {
