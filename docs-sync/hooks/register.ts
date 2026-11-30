@@ -10,8 +10,10 @@ const FALLBACK_MAX_TOKENS = 4096
 const JUDGE_TIMEOUT_MS = 10 * 60 * 1000
 // 1 回の判定に渡すテキストの上限(文字数)。超えたら関係するドキュメントを先に選ばせ、差分を分けて判定する
 const PROMPT_BUDGET = 300_000
-// 差分を分けて判定するときの回数の上限。入りきらないファイルは、判定できなかったものとして扱う
+// 差分を分けて判定するときの、確認なしで判定する回数。超えるときは、判定を始める前に全部判定するかをユーザーに聞く
 const MAX_PARTS = 5
+// 全部判定することを選んだときの回数の上限(待ち時間と使用量の安全弁)。入りきらないファイルは、判定できなかったものとして扱う
+const MAX_PARTS_ALL = 20
 // 判定の対象にするドキュメント
 const DOC_FILE = /\.mdx?$/
 // 差分を分けるときに判定から外すファイル。lock ファイル・minify されたもの・source map は、ドキュメントとのずれに関係しない
@@ -29,6 +31,12 @@ const UI_TEXT = {
     failed: (reason: string, ask: string) => `docs-sync: 実装とドキュメントの差異を確認できませんでした(${reason})。${ask}`,
     failedFiles: (reason: string, files: string[], ask: string) =>
       `docs-sync: 差分が大きく、一部のファイルで実装とドキュメントの差異を確認できませんでした(${reason})。確認できなかったファイル: ${listFiles(files, n => ` ほか ${n} 件`)}。${ask}`,
+    manyParts: (n: number, limit: number) =>
+      n <= limit
+        ? `docs-sync: 差分が大きく、全部を確認するには ${n} 回の判定が要ります(1 回最大 10 分で、最悪 ${duration(n, 'ja')}ほど)。どう進めますか?`
+        : `docs-sync: 差分が大きく、全部を確認するには ${n} 回の判定が要りますが、判定できるのは ${limit} 回までです(1 回最大 10 分で、最悪 ${duration(limit, 'ja')}ほど)。どう進めますか?`,
+    checkAll: (n: number, limit: number) => (n <= limit ? '全部判定する' : `${limit} 回分まで判定する`),
+    checkSome: (some: number) => `${some} 回分だけ判定し、残りは確認せずに進める`,
   },
   en: {
     cancel: 'Cancel',
@@ -36,8 +44,22 @@ const UI_TEXT = {
     failed: (reason: string, ask: string) => `docs-sync: could not check the documentation against the implementation (${reason}). ${ask}`,
     failedFiles: (reason: string, files: string[], ask: string) =>
       `docs-sync: the diff is large, and some files could not be checked against the documentation (${reason}). Files not checked: ${listFiles(files)}. ${ask}`,
+    manyParts: (n: number, limit: number) =>
+      n <= limit
+        ? `docs-sync: the diff is large, and checking all of it takes ${n} checks (up to 10 minutes each, ${duration(n, 'en')} at worst). How do you want to go ahead?`
+        : `docs-sync: the diff is large, and checking all of it takes ${n} checks, but at most ${limit} can run (up to 10 minutes each, ${duration(limit, 'en')} at worst). How do you want to go ahead?`,
+    checkAll: (n: number, limit: number) => (n <= limit ? 'Check all of it' : `Check up to ${limit} parts`),
+    checkSome: (some: number) => `Check ${some} parts only, and go ahead without checking the rest`,
   },
 } satisfies Record<Lang, unknown>
+
+// 判定 n 回分の最悪の待ち時間。1 時間未満は分、それ以上は 30 分単位の時間で表す
+function duration(n: number, lang: Lang): string {
+  const minutes = (n * JUDGE_TIMEOUT_MS) / 60_000
+  if (minutes < 60) return lang === 'ja' ? `${minutes} 分` : `${minutes} minutes`
+  const hours = Math.round((minutes / 60) * 2) / 2
+  return lang === 'ja' ? `${hours} 時間` : `${hours} hour${hours === 1 ? '' : 's'}`
+}
 
 // part は、差分を分けて判定したときに、その指摘が出た回(1 から)。1 回で判定したときはない
 type Finding = { doc: string; issue: string; fix: string; part?: number }
@@ -89,11 +111,13 @@ const setHead = (remote: string): Hint => a =>
 
 // 判定できなかったことを表す。ユーザーに続けるか聞く。
 // hints は止めたときに示す手段、files は判定できなかったファイル、
-// skip はユーザーが続けることを選んだときに記録する先(もう一度実行しても判定できない、差分が大きすぎるときだけ)
+// skip はユーザーが続けることを選んだときに記録する先(もう一度実行しても判定できない、差分が大きすぎるときだけ)。
+// declined は、ユーザーがすでに中止を選んだので、もう一度は聞かずに止めること
 class CheckFailed extends Error {
   hints: Hint[]
   files: string[]
   skip?: { key: string; head: string }
+  declined?: boolean
   constructor(message: string, hints: Hint[] = [], files: string[] = []) {
     super(message)
     this.hints = hints
@@ -115,7 +139,7 @@ export const register: Register = on => {
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err)
       const failed = err instanceof CheckFailed ? err : new CheckFailed(reason)
-      if (!(await confirmAfterFailure($, action, failed))) return { deny: failureDeny(action, reason, failed.hints) }
+      if (failed.declined === true || !(await confirmAfterFailure($, action, failed))) return { deny: failureDeny(action, reason, failed.hints) }
       const r = await next(e)
       // 差分が大きすぎて判定しきれなかったコミットで続けることを選び、コマンドが実行されたら、
       // 同じ base ではもう判定しない(記録できなくても続ける)
@@ -343,8 +367,17 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   // 1 つで 1 回分に入らないファイルは判定できない
   const tooLarge = [...files.huge, ...files.pieces.filter(p => p.diff.length > budget).flatMap(p => p.files)]
   const parts = packPieces(files.pieces.filter(p => p.diff.length <= budget), budget)
-  const judged = parts.slice(0, MAX_PARTS)
-  const unchecked = [...tooLarge, ...files.unreadable, ...parts.slice(MAX_PARTS).flatMap(p => p.files)]
+  // 確認なしで判定する回数を超えるなら、判定を始める前に、全部判定するかをユーザーに聞く
+  const plan = parts.length > MAX_PARTS ? await planParts($, parts.length) : { limit: MAX_PARTS, agreed: false }
+  if (plan === 'cancel') {
+    const err = new CheckFailed(`the diff needs ${parts.length} parts to check in full, and the user chose not to check it`, [SPLIT_PR, DISABLE])
+    err.declined = true
+    throw err
+  }
+  const judged = parts.slice(0, plan.limit)
+  // 判定しない回のファイル。ユーザーが先に、確認せずに進めることを選んだかどうか(agreed)で扱いが変わる
+  const leftOver = parts.slice(plan.limit).flatMap(p => p.files)
+  const unchecked = [...tooLarge, ...files.unreadable, ...(plan.agreed ? [] : leftOver)]
 
   // ずれが見つかっても、残りの部分も最後まで判定して、まとめて伝える
   const findings: Finding[] = []
@@ -367,12 +400,13 @@ async function compare($: EngineInterface, root: string, base: string, head: str
     if (judged.length > 1) showStatus($, undefined)
   }
 
-  if (findings.length > 0) return { status: 'drift', findings, unchecked }
+  if (findings.length > 0) return { status: 'drift', findings, unchecked: plan.agreed ? [...unchecked, ...leftOver] : unchecked }
   if (unchecked.length > 0) {
+    if (plan.agreed) unchecked.push(...leftOver)
     const why = [
       ...(tooLarge.length > 0 ? [`${tooLarge.length} too large to check on their own`] : []),
       ...(files.unreadable.length > 0 ? [`git diff failed for ${files.unreadable.length}`] : []),
-      ...(parts.length > MAX_PARTS ? [`the diff needed ${parts.length} parts and only ${MAX_PARTS} are checked`] : []),
+      ...(parts.length > plan.limit ? [`the diff needed ${parts.length} parts and only ${plan.limit} are checked`] : []),
       ...failures.map(f => `a part failed: ${f}`),
     ].join('; ')
     const rest = failures.length < judged.length ? ', and the rest has no mismatch' : ''
@@ -389,8 +423,38 @@ async function compare($: EngineInterface, root: string, base: string, head: str
 
   const how = judged.length > 1 ? ` in ${judged.length} parts` : ''
   const left = files.skipped.size > 0 ? ` (leaving out ${files.skipped.size} files that do not affect the documentation, such as lock files)` : ''
+  // 先に確認せずに進めることが選ばれた回が残っていれば、判定しきれていないので、通ったコミットとしては記録しない。
+  // 同じコミットでもう聞かないように、続けることを選んだコミットとして記録する(記録できなくても続ける)
+  if (leftOver.length > 0) {
+    try {
+      await $.store.set(skip.key, skip.head)
+    } catch {}
+    const checked = `checked ${judged.length} of the ${parts.length} parts of the diff ${base}...${short}${left} against ${selected.length} of ${docs.length} documents and found no mismatch there. The user chose beforehand to go ahead without checking the other ${parts.length - judged.length} parts (${leftOver.length} files): ${listFiles(leftOver)}`
+    return { status: 'ok', detail: checked, checked: false }
+  }
   const checked = `checked the diff ${base}...${short}${how}${left} against ${selected.length} of ${docs.length} documents and found no mismatch between the implementation and the documentation`
   return { status: 'ok', detail: checked, checked: true }
+}
+
+// 確認なしで判定する回数を超えるとき、判定を始める前にどこまで判定するかをユーザーに聞く。
+// limit は判定する回数、agreed は残りを確認せずに進めることを選んだか。
+// 答えられない(-p 実行・閉じた)ときは、確認なしの回数だけ判定し、残りは今までどおり判定の後で聞く
+async function planParts($: EngineInterface, n: number): Promise<{ limit: number; agreed: boolean } | 'cancel'> {
+  const fallback = { limit: MAX_PARTS, agreed: false }
+  const lang = await uiLang($)
+  const text = UI_TEXT[lang]
+  const all = text.checkAll(n, MAX_PARTS_ALL)
+  const some = text.checkSome(MAX_PARTS)
+  let answer: string | undefined
+  try {
+    answer = await $.ui.ask(text.manyParts(n, MAX_PARTS_ALL), { header: 'docs-sync', options: [all, some, text.cancel] })
+  } catch {
+    return fallback
+  }
+  if (answer === all) return { limit: Math.min(n, MAX_PARTS_ALL), agreed: false }
+  if (answer === some) return { limit: MAX_PARTS, agreed: true }
+  if (answer === text.cancel) return 'cancel'
+  return fallback
 }
 
 function sizeOf(docs: Doc[]): number {

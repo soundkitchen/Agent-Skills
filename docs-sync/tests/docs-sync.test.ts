@@ -561,6 +561,16 @@ const section = (name: string, body: string) => `diff --git a/${name} b/${name}\
 const big = (name: string, size = 100_000) => section(name, `+ ${name} ${'x'.repeat(size)}\n`)
 // 判定のプロンプトに含まれる、差分を分けたときの何回目か
 const partOf = (prompt: string) => /<part index="(\d+)"/.exec(prompt)?.[1]
+// 1 つで判定 1 回分になる大きさのファイルを n 個(src/f00.ts から)
+const manyFiles = (n: number) => Object.fromEntries(Array.from({ length: n }, (_, i) => [`src/f${String(i).padStart(2, '0')}.ts`, big(`f${i}`, 200_000)]))
+// docs-sync の問いに answer で答え、問いを questions に記録する
+function answering(on: On, answer: string, questions: string[]) {
+  on('tool.call', { tool: 'AskUserQuestion' }, async ($, e) => {
+    const question = e.questions[0]!.question
+    questions.push(question)
+    return { result: { questions: e.questions, answers: { [question]: answer } } }
+  })
+}
 
 describe('docs-sync on a large diff', () => {
   test('splits a diff that is too large into parts and checks every part', async ($, on) => {
@@ -737,6 +747,101 @@ describe('docs-sync on a large diff', () => {
     expect(r.deny).toContain('This does not mean that the documentation is out of date')
     expect(r.deny).toContain('Split the branch into smaller pull requests')
     expect(r.deny).toContain('run gh pr create themselves')
+  })
+
+  test('does not ask before checking when the diff fits in 5 parts', async ($, on) => {
+    const questions: string[] = []
+    const calls = world(on, { files: manyFiles(5), model: OK })
+    answering(on, 'Check all of it', questions)
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.model).toBe(5)
+    expect(questions).toEqual([])
+    expect(r.context?.[0]).toContain('in 5 parts')
+  })
+
+  test('asks before checking when the diff needs more than 5 parts, and checks all of it when the user chooses so', async ($, on) => {
+    const questions: string[] = []
+    const calls = world(on, { files: manyFiles(12), model: OK })
+    answering(on, 'Check all of it', questions)
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    expect(calls.model).toBe(12)
+    expect(questions).toEqual(['docs-sync: the diff is large, and checking all of it takes 12 checks (up to 10 minutes each, 2 hours at worst). How do you want to go ahead?'])
+    expect(r.context?.[0]).toContain('in 12 parts')
+
+    // 全部判定して通ったコミットは、もう判定も質問もしない
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.model).toBe(12)
+    expect(questions.length).toBe(1)
+  })
+
+  test('checks 5 parts and goes ahead without asking again when the user chooses so beforehand', async ($, on) => {
+    const questions: string[] = []
+    const calls = world(on, { files: manyFiles(7), model: OK })
+    answering(on, 'Check 5 parts only, and go ahead without checking the rest', questions)
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    expect(calls.model).toBe(5)
+    expect(questions.length).toBe(1)
+    expect(r.context?.[0]).toContain('checked 5 of the 7 parts')
+    expect(r.context?.[0]).toContain('The user chose beforehand to go ahead without checking the other 2 parts (2 files): src/f05.ts, src/f06.ts')
+
+    // 同じコミットでは、もう判定も質問もしない
+    const again = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran.length).toBe(2)
+    expect(calls.model).toBe(5)
+    expect(questions.length).toBe(1)
+    expect(again.context?.[0]).toContain('already chose to go ahead')
+  })
+
+  test('blocks with the findings and the files left unchecked when the 5 parts find a drift', async ($, on) => {
+    const questions: string[] = []
+    const calls = world(on, { files: manyFiles(7), model: DRIFT })
+    answering(on, 'Check 5 parts only, and go ahead without checking the rest', questions)
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual([])
+    expect(questions.length).toBe(1)
+    expect(r.deny).toContain('says --fast but the CLI now takes --quick')
+    expect(r.deny).toContain('src/f05.ts, src/f06.ts')
+  })
+
+  test('blocks without checking or asking again when the user cancels beforehand', async ($, on) => {
+    const questions: string[] = []
+    const calls = world(on, { files: manyFiles(7), model: OK })
+    answering(on, 'Cancel', questions)
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual([])
+    expect(calls.model).toBe(0)
+    expect(questions.length).toBe(1)
+    expect(r.deny).toContain('the diff needs 7 parts to check in full, and the user chose not to check it')
+    expect(r.deny).toContain('Split the branch into smaller pull requests')
+  })
+
+  test('checks at most 20 parts when the user chooses to check all of it, and asks about the rest afterwards', async ($, on) => {
+    const questions: string[] = []
+    const calls = world(on, { files: manyFiles(22), model: OK })
+    on('tool.call', { tool: 'AskUserQuestion' }, async ($, e) => {
+      const question = e.questions[0]!.question
+      questions.push(question)
+      const answer = questions.length === 1 ? 'Check up to 20 parts' : 'Create the PR anyway'
+      return { result: { questions: e.questions, answers: { [question]: answer } } }
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.model).toBe(20)
+    expect(questions[0]).toContain('takes 22 checks, but at most 20 can run (up to 10 minutes each, 3.5 hours at worst)')
+    expect(questions[1]).toContain('the diff needed 22 parts and only 20 are checked')
+    expect(questions[1]).toContain('src/f20.ts')
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    expect(r.context?.[0]).toContain('the user chose to go ahead anyway')
+  })
+
+  test('asks in Japanese before checking when the language setting is Japanese', async ($, on) => {
+    const questions: string[] = []
+    const calls = world(on, { files: manyFiles(6), model: OK, language: 'japanese' })
+    answering(on, '全部判定する', questions)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.model).toBe(6)
+    expect(questions).toEqual(['docs-sync: 差分が大きく、全部を確認するには 6 回の判定が要ります(1 回最大 10 分で、最悪 1 時間ほど)。どう進めますか?'])
   })
 
   test('puts the findings for the same document together and asks to apply them all when they come from different parts', async ($, on) => {
