@@ -84,6 +84,10 @@ function world(
     deniedRuns?: number
     // モデルの呼び出しが返るまでの実時間(ミリ秒)。同時に呼んでいる数を calls.maxInFlight に記録するために使う
     modelDelayMs?: number
+    // base との分岐点(git merge-base の結果、省略すると base000)
+    mergeBase?: string
+    // fix/foo が追跡しているブランチ(省略すると fix/foo)
+    upstream?: string
     model: Model
   },
 ) {
@@ -148,8 +152,10 @@ function world(
     if (sub === 'rev-parse HEAD') return ok(`${HEAD}\n`)
     if (sub === 'symbolic-ref --short --quiet HEAD') return ok('fix/foo\n')
     if (sub === 'config branch.fix/foo.remote') return ok('origin\n')
-    if (sub === 'config branch.fix/foo.merge') return ok('refs/heads/fix/foo\n')
+    if (sub === 'config branch.fix/foo.merge') return ok(`refs/heads/${opts.upstream ?? 'fix/foo'}\n`)
+    if (/^merge-base \S+ \w+$/.test(sub)) return ok(`${opts.mergeBase ?? 'base000'}\n`)
     // partial clone の remote は、fetch の行末に [blob:none] が付く
+    if (sub === 'remote') return ok(Object.keys(remotes).map(n => `${n}\n`).join(''))
     if (sub === 'remote -v') {
       return ok(Object.entries(remotes).map(([n, u]) => `${n}\t${u} (fetch)${opts.partial === n ? ' [blob:none]' : ''}\n${n}\t${u} (push)\n`).join(''))
     }
@@ -818,7 +824,7 @@ describe('docs-sync on a large diff', () => {
     expect(again.context?.[0]).toContain('already chose to go ahead')
   })
 
-  test('does not remember the choice to check 5 parts only when the command does not run', async ($, on) => {
+  test('forgets the answer and asks again when the user denies the command', async ($, on) => {
     const questions: string[] = []
     const calls = world(on, { files: manyFiles(7), model: OK, deniedRuns: 1 })
     answering(on, 'Check 5 parts only, and go ahead without checking the rest', questions)
@@ -826,11 +832,146 @@ describe('docs-sync on a large diff', () => {
     expect(r.deny).toBe('The user denied this command')
     expect(calls.ran).toEqual([])
 
-    // 実行されなかったので、次はまた聞いて判定する
+    // 拒否されたので、コミットは記録せず、問いへの答えも忘れる(選び直せるように)。次はまた聞いて判定する
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(calls.ran).toEqual(['gh pr create --fill'])
     expect(questions.length).toBe(2)
     expect(calls.model).toBe(10)
+  })
+
+  test('asks again when the diff grows and more parts would be left unchecked', async ($, on) => {
+    const questions: string[] = []
+    const files = manyFiles(7)
+    let drift = true
+    const calls = world(on, { files, model: prompt => (drift ? DRIFT(prompt) : OK(prompt)) })
+    answering(on, 'Check 5 parts only, and go ahead without checking the rest', questions)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(questions.length).toBe(1)
+    // 同じ PR で差分が 9 回分に増えると、確認しない分が増えるので聞き直す
+    drift = false
+    Object.assign(files, manyFiles(9))
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(questions.length).toBe(2)
+    expect(questions[1]).toContain('takes 9 checks')
+    expect(calls.model).toBe(10)
+  })
+
+  test('keeps the answer to check all of it when the diff grows within the limit', async ($, on) => {
+    const questions: string[] = []
+    const files = manyFiles(7)
+    let drift = true
+    const calls = world(on, { files, model: prompt => (drift ? DRIFT(prompt) : OK(prompt)) })
+    answering(on, 'Check all of it', questions)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    drift = false
+    Object.assign(files, manyFiles(9))
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(questions.length).toBe(1)
+    expect(calls.model).toBe(16)
+  })
+
+  test('asks again for a later pull request from the same branch, which starts from another point of the base', async ($, on) => {
+    const questions: string[] = []
+    const opts = { files: manyFiles(7), mergeBase: 'release1', model: DRIFT }
+    world(on, opts)
+    answering(on, 'Check all of it', questions)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    opts.mergeBase = 'release2'
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(questions.length).toBe(2)
+  })
+
+  test('uses the name of the branch itself, not the base it tracks, for the pull request', async ($, on) => {
+    // git switch -c fix/foo origin/main のように、base を追跡しているブランチ
+    const questions: string[] = []
+    let drift = true
+    const calls = world(on, { files: manyFiles(7), upstream: 'main', prs: [OPEN_PR], model: prompt => (drift ? DRIFT(prompt) : OK(prompt)) })
+    answering(on, 'Check all of it', questions)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    drift = false
+    // PR の head(fix/foo)への push で、同じ PR として聞かない
+    await $.tool.call({ tool: 'Bash', command: 'git push origin fix/foo' })
+    expect(questions.length).toBe(1)
+    expect(calls.model).toBe(14)
+  })
+
+  test('uses the name of the branch itself in a fork, where it tracks the main of the fork and the base is upstream/main', async ($, on) => {
+    const questions: string[] = []
+    let drift = true
+    const calls = world(on, { files: manyFiles(7), remotes: FORK_REMOTES, upstream: 'main', model: prompt => (drift ? DRIFT(prompt) : OK(prompt)) })
+    answering(on, 'Check all of it', questions)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    drift = false
+    // PR のブランチを fix/foo と明示しても、同じ PR として聞かない
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --head fix/foo --fill' })
+    expect(questions.length).toBe(1)
+    expect(calls.model).toBe(14)
+    expect(calls.git).toContain(`diff --no-color upstream/main...${HEAD}`)
+  })
+
+  test('uses the name of the tracked branch for the pull request, so that a push to it does not ask again', async ($, on) => {
+    const questions: string[] = []
+    let drift = true
+    const calls = world(on, {
+      files: manyFiles(7),
+      upstream: 'feature/foo',
+      prs: [{ ...OPEN_PR, headRefName: 'feature/foo' }],
+      model: prompt => (drift ? DRIFT(prompt) : OK(prompt)),
+    })
+    answering(on, 'Check all of it', questions)
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    drift = false
+    await $.tool.call({ tool: 'Bash', command: 'git push origin fix/foo:feature/foo' })
+    expect(questions.length).toBe(1)
+    expect(calls.model).toBe(14)
+  })
+
+  test('does not ask again for the same pull request after the user chose to check all of it and fixed a drift', async ($, on) => {
+    const questions: string[] = []
+    let drift = true
+    const calls = world(on, { files: manyFiles(7), model: prompt => (drift ? DRIFT(prompt) : OK(prompt)) })
+    answering(on, 'Check all of it', questions)
+    const blocked = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(blocked.deny).toContain('says --fast but the CLI now takes --quick')
+    expect(calls.model).toBe(7)
+
+    // ドキュメントを直してやり直す。同じ PR(ブランチ)なので聞かずに、全部を判定し直す
+    drift = false
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(questions.length).toBe(1)
+    expect(calls.model).toBe(14)
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    expect(r.context?.[0]).toContain('in 7 parts, as the user chose earlier for this pull request to check all of it')
+  })
+
+  test('uses the answer for the pull request when a push updates it', async ($, on) => {
+    const questions: string[] = []
+    let drift = true
+    const calls = world(on, { files: manyFiles(7), prs: [OPEN_PR], model: prompt => (drift ? DRIFT(prompt) : OK(prompt)) })
+    answering(on, 'Check 5 parts only, and go ahead without checking the rest', questions)
+    await $.tool.call({ tool: 'Bash', command: 'git push origin fix/foo' })
+    drift = false
+    const r = await $.tool.call({ tool: 'Bash', command: 'git push origin fix/foo' })
+    expect(questions.length).toBe(1)
+    expect(calls.model).toBe(10)
+    expect(r.context?.[0]).toContain('The user chose earlier for this pull request to go ahead without checking the other 2 parts')
+  })
+
+  test('asks again for another branch, and after the user cancelled', async ($, on) => {
+    const questions: string[] = []
+    world(on, { files: manyFiles(7), model: OK })
+    on('tool.call', { tool: 'AskUserQuestion' }, async ($, e) => {
+      const question = e.questions[0]!.question
+      questions.push(question)
+      return { result: { questions: e.questions, answers: { [question]: questions.length === 1 ? 'Cancel' : 'Check all of it' } } }
+    })
+    // 中止は覚えないので、同じブランチでもまた聞く
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(questions.length).toBe(2)
+    // 別のブランチの PR では、また聞く
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --head feature/x --fill' })
+    expect(questions.length).toBe(3)
   })
 
   test('does not ask again about the parts the user chose not to check when other files cannot be checked', async ($, on) => {
@@ -980,9 +1121,9 @@ describe('docs-sync on a large diff', () => {
     })
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(shown).toEqual([
-      'docs-sync: 差分を分けて確認しています(2 回中 0 回が完了)',
-      'docs-sync: 差分を分けて確認しています(2 回中 1 回が完了)',
-      'docs-sync: 差分を分けて確認しています(2 回中 2 回が完了)',
+      '差分を分けて確認しています(2 回中 0 回が完了)',
+      '差分を分けて確認しています(2 回中 1 回が完了)',
+      '差分を分けて確認しています(2 回中 2 回が完了)',
       undefined,
     ])
   })
@@ -996,9 +1137,9 @@ describe('docs-sync on a large diff', () => {
     })
     await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(shown).toEqual([
-      'docs-sync: checking the diff in parts (0 of 2 done)',
-      'docs-sync: checking the diff in parts (1 of 2 done)',
-      'docs-sync: checking the diff in parts (2 of 2 done)',
+      'checking the diff in parts (0 of 2 done)',
+      'checking the diff in parts (1 of 2 done)',
+      'checking the diff in parts (2 of 2 done)',
       undefined,
     ])
   })
