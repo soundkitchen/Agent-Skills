@@ -52,6 +52,7 @@ Agent-Skills/
   <skill-name>/
     SKILL.md         ← Claude が読む指示書
     README.md        ← 人向けの説明(使い方・引数・前提)
+    (その他)         ← skill が使うファイル(例: you-are-a-reviewer の推奨設定 reviewer-settings.json)
   <mod-name>/
     .claude-plugin/plugin.json  ← plugin のマニフェスト
     hooks/hooks.json            ← hooks module の場所(`modules`)
