@@ -34,6 +34,7 @@ function configOf(env: Record<string, string> | undefined, key: string): string 
 // unfetched なら upstream/main はまだ fetch していない。partial は partial clone の remote の名前
 // files はファイルごとの差分(差分全体はそれをつなげたもの)。binary はバイナリ、generated は linguist-generated のファイル。
 // truncated なら、差分全体の出力が 4 MiB を超えて切れる。unreadable はファイルごとの差分を取れないファイル
+// deleted は削除したファイルで、--irreversible-delete の差分ではヘッダーだけになる。leanFails なら、その差分全体を取れない
 // remoteHeads は <remote>/HEAD が指すブランチ(省略すると origin だけ main)、refs はほかに解決できる ref とそのコミット
 // git は SUBCOMMAND_OFF を外して calls.git に記録する(GIT_NO_LAZY_FETCH 付きなら calls.noLazy にも)。
 // fsmonitor・外部 diff・textconv を止めていない git と gh は失敗させ、calls.unsafe に記録する。
@@ -57,6 +58,8 @@ function world(
     generated?: string[]
     truncated?: boolean
     unreadable?: string[]
+    deleted?: string[]
+    leanFails?: boolean
     remoteHeads?: Record<string, string>
     refs?: Record<string, string>
     // モデルの出力の上限。これを超える maxTokens の呼び出しは拒否する
@@ -74,6 +77,9 @@ function world(
   const docs = opts.docs ?? { 'README.md': '# Tool\n\nRun `tool --fast`.\n' }
   const calls = { model: 0, models: [] as string[], maxTokens: [] as number[], systems: [] as string[], ran: [] as string[], git: [] as string[], gh: [] as string[], cwds: [] as string[], unsafe: [] as string[], noLazy: [] as string[] }
   const remoteHeads = opts.remoteHeads ?? { origin: 'main' }
+  // ファイル 1 つの差分。lean(--irreversible-delete)なら、削除したファイルはヘッダーだけになる
+  const fileDiff = (f: string, lean: boolean) =>
+    lean && opts.deleted?.includes(f) === true ? `diff --git a/${f} b/${f}\ndeleted file mode 100644\n` : (opts.files?.[f] ?? '')
 
   mock.store(on)
   const clock = opts.clockFails ? undefined : mock.clock(on)
@@ -148,21 +154,26 @@ function world(
     const ref = /^rev-parse --verify --quiet (\S+)\^\{commit\}$/.exec(sub)
     if (ref !== null && opts.refs?.[ref[1]!] !== undefined) return ok(`${opts.refs[ref[1]!]}\n`)
     if (sub.startsWith('rev-parse --verify --quiet')) return fail
-    if (/^diff --no-color \S+\.\.\.\w+$/.test(sub)) {
+    const whole = /^diff --no-color (--irreversible-delete )?\S+\.\.\.\w+$/.exec(sub)
+    if (whole !== null) {
       if (opts.truncated === true) return { value: { ...ok('+ cut').value, isStdoutTruncated: true } }
-      return ok(opts.diff ?? (opts.files !== undefined ? Object.values(opts.files).join('') : '+ renamed --fast to --quick\n'))
+      const lean = whole[1] !== undefined
+      if (lean && opts.leanFails === true) return fail
+      if (opts.files !== undefined) return ok(Object.keys(opts.files).map(f => fileDiff(f, lean)).join(''))
+      return ok(opts.diff ?? '+ renamed --fast to --quick\n')
     }
     if (/^diff --numstat -z (--no-renames )?\S+$/.test(sub)) {
       return ok(Object.keys(opts.files ?? {}).map(f => `${opts.binary?.includes(f) === true ? '-\t-' : '1\t0'}\t${f}\0`).join(''))
     }
-    const one = /^diff --no-color --no-renames \S+ -- :\(literal\)(.+)$/.exec(sub)
-    if (one !== null) return opts.unreadable?.includes(one[1]!) === true ? fail : ok(opts.files?.[one[1]!] ?? '')
+    const one = /^diff --no-color --irreversible-delete --no-renames \S+ -- :\(literal\)(.+)$/.exec(sub)
+    if (one !== null) return opts.unreadable?.includes(one[1]!) === true ? fail : ok(fileDiff(one[1]!, true))
     if (plain[0] === 'check-attr') {
       const paths = (e.init?.stdin ?? '').split('\0').filter(f => f !== '')
       const generated = (f: string) => (opts.generated?.includes(f) === true ? 'set' : 'unspecified')
       return ok(paths.flatMap(f => [f, 'linguist-generated', generated(f), f, 'linguist-vendored', 'unspecified']).join('\0') + '\0')
     }
     if (/^diff --name-only \S+\.\.\.\w+$/.test(sub)) return ok('src/cli.ts\n')
+    if (/^diff --name-only --diff-filter=D \S+\.\.\.\w+$/.test(sub)) return ok((opts.deleted ?? []).map(f => `${f}\n`).join(''))
     if (sub.startsWith('ls-tree -r --name-only')) return ok([...Object.keys(docs), 'src/cli.ts'].join('\n') + '\n')
     if (plain[0] === 'show') {
       const path = plain[1]!.replace(/^\w+:/, '')
@@ -565,6 +576,8 @@ describe('docs-sync on a large diff', () => {
     expect(r.context?.[0]).toContain('in 2 parts')
     // 差分全体を取れているので、ファイルごとに git diff を実行し直さない
     expect(calls.git.some(g => g.includes(':(literal)'))).toBe(false)
+    // 削除したファイルがないので、中身を省いた差分を取り直さない
+    expect(calls.git.some(g => g.includes('--irreversible-delete'))).toBe(false)
   })
 
   test('splits a diff just under the budget instead of leaving no room for the documents', async ($, on) => {
@@ -604,6 +617,63 @@ describe('docs-sync on a large diff', () => {
     expect(r.context?.[0]).toContain('leaving out 4 files')
   })
 
+  test('leaves out the contents of deleted files, and checks in one go when the rest fits', async ($, on) => {
+    const prompts: string[] = []
+    const calls = world(on, {
+      files: { 'src/old.ts': big('old', 400_000), 'src/cli.ts': section('src/cli.ts', '+ renamed --fast to --quick\n') },
+      deleted: ['src/old.ts'],
+      model: prompt => (prompts.push(prompt), { text: '{"status":"ok"}' }),
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual(['gh pr create --fill'])
+    expect(prompts.length).toBe(1)
+    expect(prompts[0]).not.toContain('<part')
+    expect(prompts[0]).toContain('diff --git a/src/old.ts b/src/old.ts\ndeleted file mode 100644')
+    expect(prompts[0]).not.toContain('xxxxxxxxxx')
+    expect(prompts[0]).toContain('renamed --fast to --quick')
+    expect(r.context?.[0]).toContain('found no mismatch')
+  })
+
+  test('keeps the contents of deleted files when the whole diff fits', async ($, on) => {
+    const prompts: string[] = []
+    const calls = world(on, {
+      files: { 'src/old.ts': section('src/old.ts', 'deleted file mode 100644\n- export const fast = true\n') },
+      deleted: ['src/old.ts'],
+      model: prompt => (prompts.push(prompt), { text: '{"status":"ok"}' }),
+    })
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(prompts[0]).toContain('- export const fast = true')
+    expect(calls.git.some(g => g.includes('--irreversible-delete'))).toBe(false)
+  })
+
+  test('tells Claude to run again when the diff without the contents of deleted files cannot be taken', async ($, on) => {
+    const calls = world(on, {
+      files: { 'src/old.ts': big('old', 400_000) },
+      deleted: ['src/old.ts'],
+      leanFails: true,
+      model: OK,
+    })
+    const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(calls.ran).toEqual([])
+    expect(calls.model).toBe(0)
+    expect(r.deny).toContain(`git diff --irreversible-delete origin/main...${HEAD} failed`)
+    expect(r.deny).toContain('Run gh pr create again')
+  })
+
+  test('leaves out the contents of deleted files when it takes the diff file by file', async ($, on) => {
+    const prompts: string[] = []
+    world(on, {
+      files: { 'src/old.ts': big('old'), 'src/cli.ts': section('src/cli.ts', '+ renamed --fast to --quick\n') },
+      deleted: ['src/old.ts'],
+      truncated: true,
+      model: prompt => (prompts.push(prompt), { text: '{"status":"ok"}' }),
+    })
+    await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
+    expect(prompts.length).toBe(1)
+    expect(prompts[0]).toContain('deleted file mode 100644')
+    expect(prompts[0]).not.toContain('xxxxxxxxxx')
+  })
+
   test('keeps checking the other parts after a drift and reports all findings together', async ($, on) => {
     const calls = world(on, {
       files: { 'src/a.ts': big('a'), 'src/b.ts': big('b'), 'src/c.ts': big('c') },
@@ -630,7 +700,7 @@ describe('docs-sync on a large diff', () => {
     const r = await $.tool.call({ tool: 'Bash', command: 'gh pr create --fill' })
     expect(r.context?.[0]).toContain('found no mismatch')
     expect(calls.unsafe).toEqual([])
-    expect(calls.git).toContain(`diff --no-color --no-renames origin/main...${HEAD} -- :(literal)src/cli.ts`)
+    expect(calls.git).toContain(`diff --no-color --irreversible-delete --no-renames origin/main...${HEAD} -- :(literal)src/cli.ts`)
     expect(calls.git).toContain(`show ${HEAD}:README.md`)
     expect(calls.gh).toEqual(['repo view --json nameWithOwner,defaultBranchRef'])
   })

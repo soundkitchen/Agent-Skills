@@ -291,7 +291,7 @@ async function compare($: EngineInterface, root: string, base: string, head: str
   const range = `${base}...${head}`
   const short = head.slice(0, 7)
   // 差分全体が 4 MiB を超えて切れたときも、ファイルごとに取り直して分けて判定する
-  const whole = await gitOut($, ['diff', '--no-color', range], root)
+  let whole = await gitOut($, ['diff', '--no-color', range], root)
   if (whole === undefined) throw new CheckFailed(`git diff ${range} failed`, [RETRY])
   if (whole !== TRUNCATED && whole.trim() === '') {
     return { status: 'ok', detail: `there is no diff between ${base} and ${short}, so there was nothing to check`, checked: false }
@@ -302,10 +302,24 @@ async function compare($: EngineInterface, root: string, base: string, head: str
     return { status: 'ok', detail: `the repository has no Markdown documents at ${short}, so there was nothing to check`, checked: false }
   }
 
+  // 差分全体とドキュメントが予算に入るか、差分全体が予算の半分までなら、1 回で判定する(入らないドキュメントは選ばせる)
+  const fits = (diff: string | typeof TRUNCATED): diff is string =>
+    diff !== TRUNCATED && (diff.length + sizeOf(docs) <= PROMPT_BUDGET || diff.length <= PROMPT_BUDGET / 2)
+  // 入らなければ、削除したファイルの中身を省いて取り直す。消えたことはヘッダー(deleted file mode)で分かり、
+  // 中身はドキュメントとのずれを見るのにほとんど要らない。入る差分は、判定の質を変えないようにそのまま使う。
+  // 削除がなければ同じ差分になるので、取り直さない
+  if (!fits(whole)) {
+    const deleted = await git($, ['diff', '--name-only', '--diff-filter=D', range], root)
+    if (deleted === undefined) throw new CheckFailed(`git diff --diff-filter=D ${range} failed`, [RETRY])
+    if (deleted.trim() !== '') {
+      whole = await gitOut($, ['diff', '--no-color', '--irreversible-delete', range], root)
+      if (whole === undefined) throw new CheckFailed(`git diff --irreversible-delete ${range} failed`, [RETRY])
+    }
+  }
+
   // 実装を読む判定なので、作業中のセッションと同じモデルで見る
   const model = await $.session.model()
-  // 差分全体とドキュメントが予算に入るか、差分全体が予算の半分までなら、1 回で判定する(入らないドキュメントは選ばせる)
-  if (whole !== TRUNCATED && (whole.length + sizeOf(docs) <= PROMPT_BUDGET || whole.length <= PROMPT_BUDGET / 2)) {
+  if (fits(whole)) {
     const changed = (await git($, ['diff', '--name-only', range], root)) ?? ''
     const selected = await selectDocs($, model, docs, PROMPT_BUDGET - whole.length, changed, signal)
     const findings = await judge($, model, selected, whole, signal)
@@ -424,7 +438,9 @@ async function fileDiffs(
       skipped.add(path)
       continue
     }
-    const diff = byFile ? await gitOut($, ['diff', '--no-color', '--no-renames', range, '--', `:(literal)${path}`], root) : sections[i]!
+    const diff = byFile
+      ? await gitOut($, ['diff', '--no-color', '--irreversible-delete', '--no-renames', range, '--', `:(literal)${path}`], root)
+      : sections[i]!
     if (diff === undefined) unreadable.push(path)
     else if (diff === TRUNCATED) huge.push(path)
     else if (diff.trim() !== '') pieces.push({ files: [path], diff })
@@ -1488,6 +1504,7 @@ export function failureDeny(action: Action, reason: string, hints: Hint[] = []):
 const JUDGE_SYSTEM = `You check whether a branch's documentation still matches its implementation, before a pull request is opened.
 
 You get the branch's diff against its base, and the repository's Markdown documents as of the branch head.
+When the diff is large, a deleted file is shown by its header only ("deleted file mode"), without its contents: the whole file was removed.
 
 Report a finding only when a document now says something the code no longer does, or misses something it clearly should cover given what the document already covers. Examples:
 - A document describes a behavior, option, argument, command, file, or name that the diff changed, renamed, or removed.
